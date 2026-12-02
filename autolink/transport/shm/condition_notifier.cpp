@@ -30,7 +30,9 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <ctime>
+#include <errno.h>
 #include <new>
 
 #if defined(_WIN32)
@@ -97,37 +99,6 @@ inline bool IsProcessAlive(int32_t pid) {
 }
 #endif
 
-#ifdef __linux__
-inline void FutexWakeOne(std::atomic<uint32_t>* addr) {
-    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
-                  "atomic<uint32_t> must match uint32_t for futex");
-    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, 1,
-            nullptr, nullptr, 0);
-}
-
-inline void FutexWakeAll(std::atomic<uint32_t>* addr) {
-    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, INT_MAX,
-            nullptr, nullptr, 0);
-}
-
-inline void FutexWaitAbsMonotonic(std::atomic<uint32_t>* addr,
-                                  uint32_t expected,
-                                  const struct timespec& abs_deadline) {
-    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_BITSET,
-            expected, &abs_deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
-}
-#else
-inline void FutexWakeOne(std::atomic<uint32_t>*) {}
-inline void FutexWakeAll(std::atomic<uint32_t>*) {}
-inline void FutexWaitAbsMonotonic(std::atomic<uint32_t>* addr,
-                                  uint32_t expected,
-                                  const struct timespec&) {
-    if (addr->load(std::memory_order_acquire) == expected) {
-        std::this_thread::sleep_for(std::chrono::microseconds(25));
-    }
-}
-#endif
-
 inline void NowMonotonic(struct timespec* ts) {
 #if defined(_WIN32)
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -149,7 +120,13 @@ ConditionNotifier::ConditionNotifier() {
     shm_name_ = win_shm::NotifierName();
     ADEBUG << "condition notifier shm: " << shm_name_;
 #else
+#ifdef __linux__
     key_ = static_cast<key_t>(Hash("/autolink/transport/shm/notifier_v3"));
+#else
+    // Different segment: the portable condvar is not in the Linux v3 layout.
+    key_ = static_cast<key_t>(
+        Hash("/autolink/transport/shm/notifier_v4_portable"));
+#endif
     ADEBUG << "condition notifier key: " << key_;
 #endif
     shm_size_ = sizeof(Indicator);
@@ -212,7 +189,7 @@ void ConditionNotifier::ReleaseListenerSlot() {
         slot.sleeping.store(0, std::memory_order_release);
         slot.channel_mask.store(0, std::memory_order_release);
         slot.futex_word.fetch_add(1, std::memory_order_release);
-        FutexWakeAll(&slot.futex_word);
+        WakeAll(&slot.futex_word);
         slot.pid.store(0, std::memory_order_release);
         slot_index_ = -1;
     }
@@ -241,7 +218,7 @@ void ConditionNotifier::Shutdown() {
     if (indicator_ != nullptr) {
         ReleaseListenerSlot();
         indicator_->fallback_futex_seq.fetch_add(1, std::memory_order_release);
-        FutexWakeAll(&indicator_->fallback_futex_seq);
+        WakeAll(&indicator_->fallback_futex_seq);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     Reset();
@@ -270,16 +247,143 @@ bool ConditionNotifier::Notify(const ReadableInfo& info) {
         if (slot.sleeping.load(std::memory_order_acquire) != 0 &&
             (slot.channel_mask.load(std::memory_order_relaxed) & bit) != 0) {
             slot.futex_word.fetch_add(1, std::memory_order_release);
-            FutexWakeOne(&slot.futex_word);
+            WakeOne(&slot.futex_word);
         }
     }
 
     if (indicator_->fallback_waiters.load(std::memory_order_acquire) > 0) {
         indicator_->fallback_futex_seq.fetch_add(1, std::memory_order_release);
-        FutexWakeAll(&indicator_->fallback_futex_seq);
+        WakeAll(&indicator_->fallback_futex_seq);
     }
 
     return true;
+}
+
+int ConditionNotifier::PopPending(ReadableInfo* info) {
+    if (indicator_ == nullptr || info == nullptr) {
+        return 0;
+    }
+    uint64_t seq = indicator_->next_seq.load(std::memory_order_acquire);
+    if (seq == next_seq_) {
+        return 0;
+    }
+    const uint64_t idx = next_seq_ & (kBufLength - 1);
+    const uint64_t actual_seq =
+        indicator_->seqs[idx].load(std::memory_order_acquire);
+    if (actual_seq >= next_seq_) {
+        next_seq_ = actual_seq;
+        *info = indicator_->infos[idx];
+        ++next_seq_;
+        return 1;
+    }
+    return -1;
+}
+
+bool ConditionNotifier::TryListen(ReadableInfo* info) {
+    if (info == nullptr || is_shutdown_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    // A slot the writer has claimed but not published yet is not empty.
+    // Spin a few pauses, then let the caller sleep in Listen().
+    for (int i = 0; i < 64; ++i) {
+        const int r = PopPending(info);
+        if (r == 1) {
+            return true;
+        }
+        if (r == 0) {
+            return false;
+        }
+        CpuRelax();
+    }
+    return false;
+}
+
+void ConditionNotifier::WakeOne(std::atomic<uint32_t>* addr) {
+#if defined(_WIN32)
+    // Windows has no cross-process futex or condvar; listeners poll instead.
+    (void)addr;
+#elif defined(__linux__)
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+                  "atomic<uint32_t> must match uint32_t for futex");
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, 1,
+            nullptr, nullptr, 0);
+#else
+    if (indicator_ == nullptr ||
+        indicator_->wake_ready.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    pthread_mutex_lock(&indicator_->wake_mu);
+    pthread_cond_broadcast(&indicator_->wake_cv);
+    pthread_mutex_unlock(&indicator_->wake_mu);
+#endif
+}
+
+void ConditionNotifier::WakeAll(std::atomic<uint32_t>* addr) {
+#if defined(_WIN32)
+    (void)addr;
+#elif defined(__linux__)
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, INT_MAX,
+            nullptr, nullptr, 0);
+#else
+    WakeOne(addr);
+#endif
+}
+
+void ConditionNotifier::WaitWord(std::atomic<uint32_t>* addr, uint32_t expected,
+                                 const struct timespec& abs_deadline) {
+#if defined(_WIN32)
+    // Nothing can wake a Windows listener early, so wait in short slices and
+    // let Listen() re-check the deadline between them.
+    (void)abs_deadline;
+    if (addr->load(std::memory_order_acquire) == expected) {
+        std::this_thread::sleep_for(std::chrono::microseconds(25));
+    }
+#elif defined(__linux__)
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_BITSET,
+            expected, &abs_deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
+#else
+    if (indicator_ == nullptr ||
+        indicator_->wake_ready.load(std::memory_order_acquire) == 0) {
+        if (addr->load(std::memory_order_acquire) == expected) {
+            std::this_thread::sleep_for(std::chrono::microseconds(25));
+        }
+        return;
+    }
+
+    struct timespec deadline = abs_deadline;
+    if (indicator_->wake_clock != CLOCK_MONOTONIC) {
+        struct timespec mono_now;
+        struct timespec real_now;
+        clock_gettime(CLOCK_MONOTONIC, &mono_now);
+        clock_gettime(CLOCK_REALTIME, &real_now);
+        const int64_t delta_ns =
+            (abs_deadline.tv_sec - mono_now.tv_sec) * 1000000000LL +
+            (static_cast<int64_t>(abs_deadline.tv_nsec) - mono_now.tv_nsec);
+        if (delta_ns <= 0) {
+            return;
+        }
+        int64_t rt_ns = real_now.tv_sec * 1000000000LL + real_now.tv_nsec +
+                        delta_ns;
+        deadline.tv_sec = static_cast<time_t>(rt_ns / 1000000000LL);
+        deadline.tv_nsec = static_cast<long>(rt_ns % 1000000000LL);
+    }
+
+    pthread_mutex_lock(&indicator_->wake_mu);
+    while (addr->load(std::memory_order_acquire) == expected) {
+        struct timespec now;
+        clock_gettime(indicator_->wake_clock, &now);
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            break;
+        }
+        const int rc = pthread_cond_timedwait(&indicator_->wake_cv,
+                                              &indicator_->wake_mu, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&indicator_->wake_mu);
+#endif
 }
 
 bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
@@ -293,25 +397,8 @@ bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
         return false;
     }
 
-    auto try_pop = [&]() -> int {
-        uint64_t seq = indicator_->next_seq.load(std::memory_order_acquire);
-        if (seq == next_seq_) {
-            return 0;  // empty
-        }
-        const uint64_t idx = next_seq_ & (kBufLength - 1);
-        const uint64_t actual_seq =
-            indicator_->seqs[idx].load(std::memory_order_acquire);
-        if (actual_seq >= next_seq_) {
-            next_seq_ = actual_seq;
-            *info = indicator_->infos[idx];
-            ++next_seq_;
-            return 1;  // got message
-        }
-        return -1;  // writer claimed slot, still writing
-    };
-
     // Fast path: message already queued (avoid clock_gettime syscall).
-    int r = try_pop();
+    int r = PopPending(info);
     if (r == 1) {
         return true;
     }
@@ -334,7 +421,7 @@ bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
     };
 
     while (!is_shutdown_.load(std::memory_order_relaxed)) {
-        r = try_pop();
+        r = PopPending(info);
         if (r == 1) {
             return true;
         }
@@ -348,7 +435,7 @@ bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
         const uint32_t spins = hot_spin_budget_;
         for (uint32_t spin = 0; spin < spins; ++spin) {
             CpuRelax();
-            r = try_pop();
+            r = PopPending(info);
             if (r == 1) {
                 if (hot_spin_budget_ < 1024) {
                     hot_spin_budget_ = std::min<uint32_t>(1024, hot_spin_budget_ * 2);
@@ -381,7 +468,7 @@ bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
             if (!is_shutdown_.load(std::memory_order_relaxed) &&
                 indicator_->next_seq.load(std::memory_order_acquire) ==
                     next_seq_) {
-                FutexWaitAbsMonotonic(&slot.futex_word, fw, abs_deadline);
+                WaitWord(&slot.futex_word, fw, abs_deadline);
             }
             slot.sleeping.store(0, std::memory_order_release);
         } else {
@@ -391,8 +478,7 @@ bool ConditionNotifier::Listen(int timeout_ms, ReadableInfo* info) {
             if (!is_shutdown_.load(std::memory_order_relaxed) &&
                 indicator_->next_seq.load(std::memory_order_acquire) ==
                     next_seq_) {
-                FutexWaitAbsMonotonic(&indicator_->fallback_futex_seq, fseq,
-                                      abs_deadline);
+                WaitWord(&indicator_->fallback_futex_seq, fseq, abs_deadline);
             }
             indicator_->fallback_waiters.fetch_sub(1, std::memory_order_release);
         }
