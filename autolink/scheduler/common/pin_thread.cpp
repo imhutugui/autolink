@@ -16,8 +16,14 @@
 
 #include "autolink/scheduler/common/pin_thread.hpp"
 
+#if defined(__linux__)
+#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
+#endif
+
+#include <cstring>
+#include <sstream>
 
 namespace autolink {
 namespace scheduler {
@@ -80,7 +86,8 @@ void SetSchedAffinity(std::thread* thread, const std::vector<int>& cpus,
 }
 
 void SetSchedPolicy(std::thread* thread, std::string spolicy,
-                    int sched_priority, pid_t tid) {
+                    int sched_priority, base::Tid tid) {
+#if defined(__linux__)
     struct sched_param sp;
     int policy;
 
@@ -99,6 +106,14 @@ void SetSchedPolicy(std::thread* thread, std::string spolicy,
         setpriority(PRIO_PROCESS, tid, sched_priority);
         AINFO << "thread " << tid << " set sched_policy: " << spolicy;
     }
+#else
+    // Windows has no POSIX scheduling policies; the processor threads keep the
+    // default priority set by the runtime.
+    (void)thread;
+    (void)sched_priority;
+    ADEBUG << "thread " << tid << " sched_policy " << spolicy
+           << " is not applied on this platform.";
+#endif
 }
 
 }  // namespace scheduler

@@ -20,11 +20,16 @@
 
 #pragma once
 
+#if defined(_WIN32)
+#include <sys/stat.h>
+#else
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#endif
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -37,9 +42,9 @@ namespace autolink {
 namespace logger {
 
 inline int64_t CycleClock_Now() {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return static_cast<int64_t>(tv.tv_sec) * 1000000 + tv.tv_usec;
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 inline int64_t UsecToCycles(int64_t usec) {
@@ -47,12 +52,19 @@ inline int64_t UsecToCycles(int64_t usec) {
 }
 
 static inline void GetHostName(std::string* hostname) {
+#if defined(_WIN32)
+    // <windows.h> would redefine ERROR and Yield, which autolink/common/log.hpp
+    // token-pastes; COMPUTERNAME is set for every Windows session.
+    const char* name = std::getenv("COMPUTERNAME");
+    *hostname = (name != nullptr) ? name : "";
+#else
     struct utsname buf;
     if (0 != uname(&buf)) {
         // ensure null termination on failure
         *buf.nodename = '\0';
     }
     *hostname = buf.nodename;
+#endif
 }
 
 int32_t GetMainThreadPid();

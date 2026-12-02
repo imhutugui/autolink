@@ -16,10 +16,13 @@
 
 #include "autolink/init.hpp"
 
-#include <libgen.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <pwd.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <csignal>
 #include <cstdio>
@@ -61,8 +64,22 @@ std::unique_ptr<Node> clock_node;
 
 logger::AsyncLogger* async_logger = nullptr;
 
+int32_t CurrentProcessId() {
+#if defined(_WIN32)
+    return static_cast<int32_t>(::_getpid());
+#else
+    return static_cast<int32_t>(::getpid());
+#endif
+}
+
 void InitLogger(const char* binary_name) {
     const char* slash = strrchr(binary_name, '/');
+#if defined(_WIN32)
+    const char* backslash = strrchr(binary_name, '\\');
+    if (backslash != nullptr && (slash == nullptr || backslash > slash)) {
+        slash = backslash;
+    }
+#endif
     if (slash) {
         ::autolink::binary::SetName(slash + 1);
     } else {
@@ -75,8 +92,12 @@ void InitLogger(const char* binary_name) {
     if (FLAGS_log_dir.empty()) {
         const char* home = std::getenv("HOME");
         if (home == nullptr || home[0] == '\0') {
+#if defined(_WIN32)
+            home = std::getenv("USERPROFILE");
+#else
             const auto* user = getpwuid(getuid());
             home = user != nullptr ? user->pw_dir : nullptr;
+#endif
         }
         if (home == nullptr || home[0] == '\0') {
             throw std::runtime_error("Cannot resolve home directory for Autonomy logs");
@@ -88,17 +109,20 @@ void InitLogger(const char* binary_name) {
     // Init glog once; callers must use InitLogging / Init — never InitGoogleLogging.
     if (!google::IsGoogleLoggingInitialized()) {
         google::InitGoogleLogging(binary_name);
-        google::SetLogDestination(google::ERROR, "");
-        google::SetLogDestination(google::WARNING, "");
-        google::SetLogDestination(google::FATAL, "");
+        // GLOG_* names, not the abbreviated ones: log.hpp disables those on
+        // Windows because <windows.h> defines ERROR.
+        google::SetLogDestination(google::GLOG_ERROR, "");
+        google::SetLogDestination(google::GLOG_WARNING, "");
+        google::SetLogDestination(google::GLOG_FATAL, "");
     }
 
     // Init async logger for all severities so WARN/ERROR/FATAL also fan out.
     async_logger = new ::autolink::logger::AsyncLogger(
-        google::base::GetLogger(google::INFO));
+        google::base::GetLogger(google::GLOG_INFO));
     for (int severity = google::GLOG_INFO; severity <= google::GLOG_FATAL;
          ++severity) {
-        google::base::SetLogger(severity, async_logger);
+        google::base::SetLogger(static_cast<google::LogSeverity>(severity),
+                                async_logger);
     }
     async_logger->Start();
 }
@@ -156,7 +180,7 @@ bool Init(const char* binary_name, const std::string& dag_info) {
 
     auto global_data = GlobalData::Instance();
     if (global_data->IsMockTimeMode()) {
-        auto node_name = kClockNode + std::to_string(getpid());
+        auto node_name = kClockNode + std::to_string(CurrentProcessId());
         clock_node = std::unique_ptr<Node>(new Node(node_name));
         auto cb = [](const std::shared_ptr<const autolink::proto::Clock>& msg) {
             if (msg->clock() != 0) {

@@ -19,6 +19,10 @@
 #include <cstdlib>
 #include <new>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #if __GNUC__ >= 3
 #define autolink_likely(x) (__builtin_expect((x), 1))
 #define autolink_unlikely(x) (__builtin_expect((x), 0))
@@ -48,7 +52,14 @@
     constexpr bool name<T>::value;
 
 inline void cpu_relax() {
-#if defined(__aarch64__)
+#if defined(_MSC_VER)
+    // No GNU inline asm on MSVC.
+#if defined(_M_ARM64)
+    __yield();
+#else
+    _mm_pause();
+#endif
+#elif defined(__aarch64__)
     asm volatile("yield" ::: "memory");
 #else
     asm volatile("rep; nop" ::: "memory");

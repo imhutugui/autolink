@@ -16,13 +16,18 @@
 
 #include "autolink/transport/shm/condition_notifier.hpp"
 
+#if !defined(_WIN32)
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#endif
 
+#include <chrono>
+#include <new>
 #include <thread>
 
 #include "autolink/common/log.hpp"
 #include "autolink/common/util.hpp"
+#include "autolink/transport/shm/win_shm.hpp"
 
 namespace autolink {
 namespace transport {
@@ -30,8 +35,14 @@ namespace transport {
 using common::Hash;
 
 ConditionNotifier::ConditionNotifier() {
+#if defined(_WIN32)
+    // The indicator lives in a named file mapping on Windows.
+    shm_name_ = win_shm::NotifierName();
+    ADEBUG << "condition notifier shm: " << shm_name_;
+#else
     key_ = static_cast<key_t>(Hash("/autolink/transport/shm/notifier"));
     ADEBUG << "condition notifier key: " << key_;
+#endif
     shm_size_ = sizeof(Indicator);
 
     if (!Init()) {
@@ -113,6 +124,27 @@ bool ConditionNotifier::Init() {
 }
 
 bool ConditionNotifier::OpenOrCreate() {
+#if defined(_WIN32)
+    win_shm::Mapping mapping;
+    bool created = false;
+    if (!win_shm::CreateOrOpen(shm_name_, shm_size_, &mapping, &created)) {
+        AERROR << "create shm [" << shm_name_
+               << "] failed: " << win_shm::LastErrorMessage();
+        return false;
+    }
+
+    if (!created) {
+        ADEBUG << "shm already exist, open only.";
+        win_shm::Close(&mapping);
+        return OpenOnly();
+    }
+
+    managed_shm_ = mapping.addr;
+    map_handle_ = mapping.handle;
+    indicator_ = new (managed_shm_) Indicator();
+    ADEBUG << "open or create true.";
+    return true;
+#else
     // create managed_shm_
     int retry = 0;
     int shmid = 0;
@@ -160,9 +192,31 @@ bool ConditionNotifier::OpenOrCreate() {
 
     ADEBUG << "open or create true.";
     return true;
+#endif  // defined(_WIN32)
 }
 
 bool ConditionNotifier::OpenOnly() {
+#if defined(_WIN32)
+    win_shm::Mapping mapping;
+    if (!win_shm::Open(shm_name_, &mapping)) {
+        AERROR << "get shm [" << shm_name_
+               << "] failed: " << win_shm::LastErrorMessage();
+        return false;
+    }
+
+    if (mapping.size < shm_size_) {
+        AERROR << "shm [" << shm_name_ << "] is too small: mapped "
+               << mapping.size << " bytes, need " << shm_size_;
+        win_shm::Close(&mapping);
+        return false;
+    }
+
+    managed_shm_ = mapping.addr;
+    map_handle_ = mapping.handle;
+    indicator_ = reinterpret_cast<Indicator*>(managed_shm_);
+    ADEBUG << "open true.";
+    return true;
+#else
     // get managed_shm_
     int shmid = shmget(key_, 0, 0644);
     if (shmid == -1) {
@@ -188,9 +242,15 @@ bool ConditionNotifier::OpenOnly() {
 
     ADEBUG << "open true.";
     return true;
+#endif  // defined(_WIN32)
 }
 
 bool ConditionNotifier::Remove() {
+#if defined(_WIN32)
+    // The mapping disappears when the last handle closes; nothing to unlink.
+    ADEBUG << "remove: shm [" << shm_name_ << "] released.";
+    return true;
+#else
     int shmid = shmget(key_, 0, 0644);
     if (shmid == -1 || shmctl(shmid, IPC_RMID, 0) == -1) {
         AERROR << "remove shm failed, error code: " << strerror(errno);
@@ -199,12 +259,21 @@ bool ConditionNotifier::Remove() {
     ADEBUG << "remove success.";
 
     return true;
+#endif  // defined(_WIN32)
 }
 
 void ConditionNotifier::Reset() {
     indicator_ = nullptr;
     if (managed_shm_ != nullptr) {
+#if defined(_WIN32)
+        win_shm::Mapping mapping;
+        mapping.addr = managed_shm_;
+        mapping.handle = map_handle_;
+        win_shm::Close(&mapping);
+        map_handle_ = nullptr;
+#else
         shmdt(managed_shm_);
+#endif
         managed_shm_ = nullptr;
     }
 }

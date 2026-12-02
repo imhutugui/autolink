@@ -17,7 +17,6 @@
 #include "autolink/record/file/record_file_writer.hpp"
 
 #include <cstring>
-#include <fcntl.h>
 
 #include "autolink/common/file.hpp"
 #include "autolink/record/file/chunk_codec.hpp"
@@ -48,8 +47,7 @@ bool RecordFileWriter::Open(const std::string& path) {
     if (::autolink::common::PathExists(path_)) {
         AWARN << "File exist and overwrite, file: " << path_;
     }
-    fd_ = open(path_.data(), O_CREAT | O_WRONLY,
-               S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    fd_ = OpenFd(path_, kOpenWriteCreate);
     if (fd_ < 0) {
         AERROR << "Open file failed, file: " << path_ << ", fd: " << fd_
                << ", errno: " << errno;
@@ -113,10 +111,8 @@ void RecordFileWriter::Close() {
             AERROR << "Overwrite header section failed, file: " << path_;
         }
 
-        if (close(fd_) < 0) {
-            AERROR << "Close file failed, file: " << path_ << ", fd: " << fd_
-                   << ", errno: " << errno;
-        }
+        CloseFd(fd_);
+        fd_ = -1;
     }
 }
 
@@ -276,7 +272,7 @@ bool RecordFileWriter::WriteRawSection(proto::SectionType type,
     Section section;
     memset(&section, 0, sizeof(section));
     section = {type, static_cast<int64_t>(payload.size())};
-    ssize_t count = write(fd_, &section, sizeof(section));
+    SsizeT count = WriteFd(fd_, &section, sizeof(section));
     if (count < 0) {
         AERROR << "Write fd failed, fd: " << fd_ << ", errno: " << errno;
         return false;
@@ -288,7 +284,7 @@ bool RecordFileWriter::WriteRawSection(proto::SectionType type,
         return false;
     }
     if (!payload.empty()) {
-        count = write(fd_, payload.data(), payload.size());
+        count = WriteFd(fd_, payload.data(), payload.size());
         if (count < 0 || static_cast<size_t>(count) != payload.size()) {
             AERROR << "Write section payload failed, fd: " << fd_;
             return false;

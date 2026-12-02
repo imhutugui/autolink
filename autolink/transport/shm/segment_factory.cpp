@@ -21,8 +21,12 @@
 
 #include "autolink/common/global_data.hpp"
 #include "autolink/common/log.hpp"
+#if defined(_WIN32)
+#include "autolink/transport/shm/win_segment.hpp"
+#else
 #include "autolink/transport/shm/posix_segment.hpp"
 #include "autolink/transport/shm/xsi_segment.hpp"
+#endif
 
 namespace autolink {
 namespace transport {
@@ -30,6 +34,21 @@ namespace transport {
 using autolink::common::GlobalData;
 
 auto SegmentFactory::CreateSegment(uint64_t channel_id) -> SegmentPtr {
+#if defined(_WIN32)
+    // Windows has one backend: named shared memory (win_segment).
+    std::string segment_type(WinSegment::Type());
+    auto& shm_conf = GlobalData::Instance()->Config();
+    const std::string& configured =
+        shm_conf.transport_conf().shm_conf().shm_type();
+    if (!configured.empty() && configured != segment_type) {
+        AWARN << "shm_type [" << configured
+              << "] is not available on Windows, using [" << segment_type
+              << "].";
+    }
+
+    ADEBUG << "segment type: " << segment_type;
+    return std::make_shared<WinSegment>(channel_id);
+#else
     std::string segment_type(XsiSegment::Type());
     auto& shm_conf = GlobalData::Instance()->Config();
     if (!shm_conf.transport_conf().shm_conf().shm_type().empty()) {
@@ -43,6 +62,7 @@ auto SegmentFactory::CreateSegment(uint64_t channel_id) -> SegmentPtr {
     }
 
     return std::make_shared<XsiSegment>(channel_id);
+#endif  // defined(_WIN32)
 }
 
 }  // namespace transport

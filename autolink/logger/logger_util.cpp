@@ -16,10 +16,14 @@
 
 #include "autolink/logger/logger_util.hpp"
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstdlib>
@@ -32,14 +36,26 @@
 namespace autolink {
 namespace logger {
 
-static int32_t g_main_thread_pid = getpid();
+namespace {
+
+int32_t CurrentProcessId() {
+#if defined(_WIN32)
+    return static_cast<int32_t>(::_getpid());
+#else
+    return static_cast<int32_t>(::getpid());
+#endif
+}
+
+}  // namespace
+
+static int32_t g_main_thread_pid = CurrentProcessId();
 
 int32_t GetMainThreadPid() {
     return g_main_thread_pid;
 }
 
 bool PidHasChanged() {
-    int32_t pid = getpid();
+    int32_t pid = CurrentProcessId();
     if (g_main_thread_pid == pid) {
         return false;
     }

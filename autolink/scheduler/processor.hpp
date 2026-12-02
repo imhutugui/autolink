@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "autolink/base/thread_id.hpp"
 #include "autolink/croutine/croutine.hpp"
 #include "autolink/proto/scheduler_conf.pb.h"
 #include "autolink/scheduler/processor_context.hpp"
@@ -35,7 +36,7 @@ using croutine::CRoutine;
 
 struct Snapshot {
     std::atomic<uint64_t> execute_start_time = {0};
-    std::atomic<pid_t> processor_id = {0};
+    std::atomic<base::Tid> processor_id = {0};
     std::string routine_name;
 };
 
@@ -51,7 +52,7 @@ public:
     std::thread* Thread() {
         return &thread_;
     }
-    std::atomic<pid_t>& Tid();
+    std::atomic<base::Tid>& Tid();
 
     std::shared_ptr<Snapshot> ProcSnapshot() {
         return snap_shot_;
@@ -65,7 +66,7 @@ private:
     std::mutex mtx_ctx_;
     std::thread thread_;
 
-    std::atomic<pid_t> tid_{-1};
+    std::atomic<base::Tid> tid_{-1};
     std::atomic<bool> running_{false};
 
     std::shared_ptr<Snapshot> snap_shot_ = std::make_shared<Snapshot>();

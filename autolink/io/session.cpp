@@ -17,7 +17,6 @@
 #include "autolink/io/session.hpp"
 
 #include <cerrno>
-#include <fcntl.h>
 
 #include "autolink/common/log.hpp"
 
@@ -25,22 +24,15 @@ namespace autolink {
 namespace io {
 namespace {
 
-int SetNonBlocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags == -1) {
-        return -1;
-    }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-int AcceptNonBlocking(int fd, struct sockaddr* addr, socklen_t* addrlen) {
+SocketHandle AcceptNonBlocking(SocketHandle fd, struct sockaddr* addr,
+                               socklen_t* addrlen) {
 #if defined(__linux__)
     return accept4(fd, addr, addrlen, SOCK_NONBLOCK);
 #else
-    int sock_fd = accept(fd, addr, addrlen);
-    if (sock_fd >= 0 && SetNonBlocking(sock_fd) != 0) {
-        close(sock_fd);
-        return -1;
+    SocketHandle sock_fd = accept(fd, addr, addrlen);
+    if (sock_fd != kInvalidSocket && SetNonBlocking(sock_fd) != 0) {
+        CloseSocket(sock_fd);
+        return kInvalidSocket;
     }
     return sock_fd;
 #endif
@@ -48,53 +40,64 @@ int AcceptNonBlocking(int fd, struct sockaddr* addr, socklen_t* addrlen) {
 
 }  // namespace
 
-Session::Session() : Session(-1) {}
+Session::Session() : Session(kInvalidSocket) {}
 
-Session::Session(int fd) : fd_(fd), poll_handler_(nullptr) {
+Session::Session(SocketHandle fd) : fd_(fd), poll_handler_(nullptr) {
     poll_handler_.reset(new PollHandler(fd_));
 }
 
-int Session::Socket(int domain, int type, int protocol) {
-    if (fd_ != -1) {
+SocketHandle Session::Socket(int domain, int type, int protocol) {
+    if (fd_ != kInvalidSocket) {
         AINFO << "session has hold a valid fd[" << fd_ << "]";
-        return -1;
+        return kInvalidSocket;
     }
-#if defined(__linux__)
-    int sock_fd = socket(domain, type | SOCK_NONBLOCK, protocol);
-#else
-    int sock_fd = socket(domain, type, protocol);
-    if (sock_fd != -1 && SetNonBlocking(sock_fd) != 0) {
-        close(sock_fd);
-        sock_fd = -1;
+#ifdef _WIN32
+    // Winsock must be initialized before the first socket call; the poller does
+    // this for itself too, but a session may create its socket first.
+    if (!EnsureSocketLibrary()) {
+        AERROR << "WSAStartup failed, cannot create a socket.";
+        return kInvalidSocket;
     }
 #endif
-    if (sock_fd != -1) {
+#if defined(__linux__)
+    SocketHandle sock_fd = socket(domain, type | SOCK_NONBLOCK, protocol);
+#else
+    SocketHandle sock_fd = socket(domain, type, protocol);
+    if (sock_fd == kInvalidSocket) {
+        return kInvalidSocket;
+    }
+    if (SetNonBlocking(sock_fd) != 0) {
+        CloseSocket(sock_fd);
+        return kInvalidSocket;
+    }
+#endif
+    if (sock_fd != kInvalidSocket) {
         set_fd(sock_fd);
     }
     return sock_fd;
 }
 
 int Session::Listen(int backlog) {
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
     return listen(fd_, backlog);
 }
 
 int Session::Bind(const struct sockaddr* addr, socklen_t addrlen) {
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
     ACHECK(addr != nullptr);
     return bind(fd_, addr, addrlen);
 }
 
 auto Session::Accept(struct sockaddr* addr, socklen_t* addrlen) -> SessionPtr {
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    int sock_fd = AcceptNonBlocking(fd_, addr, addrlen);
-    while (sock_fd == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    SocketHandle sock_fd = AcceptNonBlocking(fd_, addr, addrlen);
+    while (sock_fd == kInvalidSocket && IsWouldBlock(LastSocketError())) {
         poll_handler_->Block(-1, true);
         sock_fd = AcceptNonBlocking(fd_, addr, addrlen);
     }
 
-    if (sock_fd == -1) {
+    if (sock_fd == kInvalidSocket) {
         return nullptr;
     }
 
@@ -102,15 +105,21 @@ auto Session::Accept(struct sockaddr* addr, socklen_t* addrlen) -> SessionPtr {
 }
 
 int Session::Connect(const struct sockaddr* addr, socklen_t addrlen) {
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    int optval;
+    int optval = 0;
     socklen_t optlen = sizeof(optval);
     int res = connect(fd_, addr, addrlen);
-    if (res == -1 && errno == EINPROGRESS) {
+    if (res == -1 && IsConnectInProgress(LastSocketError())) {
         poll_handler_->Block(-1, false);
+#if defined(_WIN32)
+        // Winsock takes char* / int* here, POSIX takes void* / socklen_t*.
+        getsockopt(fd_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&optval),
+                   &optlen);
+#else
         getsockopt(fd_, SOL_SOCKET, SO_ERROR, reinterpret_cast<void*>(&optval),
                    &optlen);
+#endif
         if (optval == 0) {
             res = 0;
         } else {
@@ -121,26 +130,28 @@ int Session::Connect(const struct sockaddr* addr, socklen_t addrlen) {
 }
 
 int Session::Close() {
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
     poll_handler_->Unblock();
-    int res = close(fd_);
-    fd_ = -1;
+    int res = CloseSocket(fd_);
+    fd_ = kInvalidSocket;
     return res;
 }
 
-ssize_t Session::Recv(void* buf, size_t len, int flags, int timeout_ms) {
+SsizeT Session::Recv(void* buf, size_t len, int flags, int timeout_ms) {
     ACHECK(buf != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = recv(fd_, buf, len, flags);
+    SsizeT nbytes = recv(fd_, static_cast<char*>(buf),
+                         static_cast<int>(len), flags);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while (nbytes == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, true)) {
-            nbytes = recv(fd_, buf, len, flags);
+            nbytes = recv(fd_, static_cast<char*>(buf),
+                          static_cast<int>(len), flags);
         }
         if (timeout_ms > 0) {
             break;
@@ -149,20 +160,23 @@ ssize_t Session::Recv(void* buf, size_t len, int flags, int timeout_ms) {
     return nbytes;
 }
 
-ssize_t Session::RecvFrom(void* buf, size_t len, int flags,
-                          struct sockaddr* src_addr, socklen_t* addrlen,
-                          int timeout_ms) {
+SsizeT Session::RecvFrom(void* buf, size_t len, int flags,
+                         struct sockaddr* src_addr, socklen_t* addrlen,
+                         int timeout_ms) {
     ACHECK(buf != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = recvfrom(fd_, buf, len, flags, src_addr, addrlen);
+    SsizeT nbytes =
+        recvfrom(fd_, static_cast<char*>(buf), static_cast<int>(len), flags,
+                 src_addr, addrlen);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while (nbytes == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, true)) {
-            nbytes = recvfrom(fd_, buf, len, flags, src_addr, addrlen);
+            nbytes = recvfrom(fd_, static_cast<char*>(buf),
+                              static_cast<int>(len), flags, src_addr, addrlen);
         }
         if (timeout_ms > 0) {
             break;
@@ -171,18 +185,20 @@ ssize_t Session::RecvFrom(void* buf, size_t len, int flags,
     return nbytes;
 }
 
-ssize_t Session::Send(const void* buf, size_t len, int flags, int timeout_ms) {
+SsizeT Session::Send(const void* buf, size_t len, int flags, int timeout_ms) {
     ACHECK(buf != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = send(fd_, buf, len, flags);
+    SsizeT nbytes = send(fd_, static_cast<const char*>(buf),
+                         static_cast<int>(len), flags);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while ((nbytes == -1) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, false)) {
-            nbytes = send(fd_, buf, len, flags);
+            nbytes = send(fd_, static_cast<const char*>(buf),
+                          static_cast<int>(len), flags);
         }
         if (timeout_ms > 0) {
             break;
@@ -191,21 +207,24 @@ ssize_t Session::Send(const void* buf, size_t len, int flags, int timeout_ms) {
     return nbytes;
 }
 
-ssize_t Session::SendTo(const void* buf, size_t len, int flags,
-                        const struct sockaddr* dest_addr, socklen_t addrlen,
-                        int timeout_ms) {
+SsizeT Session::SendTo(const void* buf, size_t len, int flags,
+                       const struct sockaddr* dest_addr, socklen_t addrlen,
+                       int timeout_ms) {
     ACHECK(buf != nullptr);
     ACHECK(dest_addr != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = sendto(fd_, buf, len, flags, dest_addr, addrlen);
+    SsizeT nbytes =
+        sendto(fd_, static_cast<const char*>(buf), static_cast<int>(len), flags,
+               dest_addr, addrlen);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while ((nbytes == -1) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, false)) {
-            nbytes = sendto(fd_, buf, len, flags, dest_addr, addrlen);
+            nbytes = sendto(fd_, static_cast<const char*>(buf),
+                            static_cast<int>(len), flags, dest_addr, addrlen);
         }
         if (timeout_ms > 0) {
             break;
@@ -214,16 +233,20 @@ ssize_t Session::SendTo(const void* buf, size_t len, int flags,
     return nbytes;
 }
 
-ssize_t Session::Read(void* buf, size_t count, int timeout_ms) {
+SsizeT Session::Read(void* buf, size_t count, int timeout_ms) {
     ACHECK(buf != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = read(fd_, buf, count);
+#ifdef _WIN32
+    // On Windows a Session always wraps a socket, so Read/Write are recv/send.
+    return Recv(buf, count, 0, timeout_ms);
+#else
+    SsizeT nbytes = read(fd_, buf, count);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while ((nbytes == -1) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, true)) {
             nbytes = read(fd_, buf, count);
         }
@@ -232,18 +255,22 @@ ssize_t Session::Read(void* buf, size_t count, int timeout_ms) {
         }
     }
     return nbytes;
+#endif
 }
 
-ssize_t Session::Write(const void* buf, size_t count, int timeout_ms) {
+SsizeT Session::Write(const void* buf, size_t count, int timeout_ms) {
     ACHECK(buf != nullptr);
-    ACHECK(fd_ != -1);
+    ACHECK(fd_ != kInvalidSocket);
 
-    ssize_t nbytes = write(fd_, buf, count);
+#ifdef _WIN32
+    return Send(buf, count, 0, timeout_ms);
+#else
+    SsizeT nbytes = write(fd_, buf, count);
     if (timeout_ms == 0) {
         return nbytes;
     }
 
-    while ((nbytes == -1) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    while (nbytes == -1 && IsWouldBlock(LastSocketError())) {
         if (poll_handler_->Block(timeout_ms, false)) {
             nbytes = write(fd_, buf, count);
         }
@@ -252,6 +279,7 @@ ssize_t Session::Write(const void* buf, size_t count, int timeout_ms) {
         }
     }
     return nbytes;
+#endif
 }
 
 }  // namespace io

@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "autolink/base/thread_id.hpp"
 #include "autolink/common/log.hpp"
 
 namespace autolink {
@@ -31,7 +32,7 @@ void SetSchedAffinity(std::thread* thread, const std::vector<int>& cpus,
                       const std::string& affinity, int cpu_id = -1);
 
 void SetSchedPolicy(std::thread* thread, std::string spolicy,
-                    int sched_priority, pid_t tid = -1);
+                    int sched_priority, base::Tid tid = -1);
 
 }  // namespace scheduler
 }  // namespace autolink

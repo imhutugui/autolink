@@ -16,8 +16,7 @@
 
 #include "autolink/record/file/record_file_base.hpp"
 
-#include <sys/types.h>
-#include <unistd.h>
+#include <cstdio>
 
 #include "autolink/common/log.hpp"
 
@@ -25,7 +24,7 @@ namespace autolink {
 namespace record {
 
 int64_t RecordFileBase::CurrentPosition() {
-    off_t pos = lseek(fd_, 0, SEEK_CUR);
+    const int64_t pos = SeekFd(fd_, 0, SEEK_CUR);
     if (pos < 0) {
         AERROR << "lseek failed, file: " << path_ << ", fd: " << fd_
                << ", offset: 0, whence: SEEK_CUR"
@@ -35,7 +34,7 @@ int64_t RecordFileBase::CurrentPosition() {
 }
 
 bool RecordFileBase::SetPosition(int64_t position) {
-    off_t pos = lseek(fd_, position, SEEK_SET);
+    const int64_t pos = SeekFd(fd_, position, SEEK_SET);
     if (pos < 0) {
         AERROR << "lseek failed, file: " << path_ << ", fd: " << fd_
                << ", offset: 0, whence: SEEK_SET"

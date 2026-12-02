@@ -23,7 +23,21 @@ file(GLOB_RECURSE AUTOLINK_CORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURC
 list(FILTER AUTOLINK_CORE_SOURCES EXCLUDE REGEX
   "(_test\\.cpp$|/(tools|mainboard|example|integration_test|python)/|/transport/rtps/|rtps_dispatcher\\.cpp$|rtps_topology_backend\\.cpp$)")
 
-autocmake_library(autolink SHARED SOURCES ${AUTOLINK_CORE_SOURCES})
+if(WIN32)
+  # POSIX-only backends. Windows uses named shared memory: transport/shm/
+  # win_segment.cpp + win_shm.cpp, and the condition notifier on top of them.
+  list(FILTER AUTOLINK_CORE_SOURCES EXCLUDE REGEX
+    "/transport/shm/(posix_segment|xsi_segment|multicast_notifier|arena_address_allocator|protobuf_arena_manager)\\.cpp$")
+endif()
+
+# MSVC cannot auto-import data symbols (protobuf *_globals_, static class
+# members) across a DLL boundary without __declspec(dllimport). Windows links
+# the core library statically so those references resolve in the consumer.
+if(WIN32)
+  autocmake_library(autolink STATIC SOURCES ${AUTOLINK_CORE_SOURCES})
+else()
+  autocmake_library(autolink SHARED SOURCES ${AUTOLINK_CORE_SOURCES})
+endif()
 
 # Layout root keeps includes as "autolink/proto/*.pb.h".
 # The proto directory is the search path for import "qos_profile.proto".
@@ -77,13 +91,17 @@ else()
   target_sources(autolink PRIVATE transport/rtps/security_config.cpp)
 endif()
 
-enable_language(ASM)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  set(_swap swap_aarch64.S)
-else()
-  set(_swap swap_x86_64.S)
+# MSVC has no GNU asm; the Windows port switches routines with Win32 fibers
+# implemented in croutine/detail/routine_context.cpp instead.
+if(NOT MSVC)
+  enable_language(ASM)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    set(_swap swap_aarch64.S)
+  else()
+    set(_swap swap_x86_64.S)
+  endif()
+  target_sources(autolink PRIVATE "croutine/detail/${_swap}")
 endif()
-target_sources(autolink PRIVATE "croutine/detail/${_swap}")
 
 target_include_directories(autolink PUBLIC
   $<BUILD_INTERFACE:${AUTOLINK_ROOT_DIR}>
@@ -92,24 +110,56 @@ target_include_directories(autolink PUBLIC
 
 autocmake_link(autolink Threads)
 target_link_libraries(autolink PRIVATE pugixml::pugixml)
+# Header-only JSON used by common/file.cpp; target comes from the package root.
+target_link_libraries(autolink PRIVATE nlohmann_json::nlohmann_json)
 if(TARGET glog::glog)
   target_link_libraries(autolink PUBLIC glog::glog)
 else()
   target_link_libraries(autolink PUBLIC ${GLOG_LIBRARIES})
   target_include_directories(autolink PUBLIC ${GLOG_INCLUDE_DIRS})
 endif()
-target_link_libraries(autolink PUBLIC atomic dl)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBLZ4 REQUIRED liblz4)
+if(WIN32)
+  # io/platform.hpp maps epoll onto wepoll on Windows (vcpkg "wepoll" port).
+  find_path(AUTOLINK_WEPOLL_INCLUDE_DIR NAMES wepoll.h)
+  find_library(AUTOLINK_WEPOLL_LIBRARY NAMES wepoll)
+  if(NOT AUTOLINK_WEPOLL_INCLUDE_DIR OR NOT AUTOLINK_WEPOLL_LIBRARY)
+    message(FATAL_ERROR
+      "wepoll not found. Install it with `vcpkg install wepoll` and configure "
+      "with the vcpkg toolchain, or set AUTOLINK_WEPOLL_INCLUDE_DIR and "
+      "AUTOLINK_WEPOLL_LIBRARY.")
+  endif()
+  add_library(autolink_wepoll UNKNOWN IMPORTED)
+  set_target_properties(autolink_wepoll PROPERTIES
+    IMPORTED_LOCATION "${AUTOLINK_WEPOLL_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${AUTOLINK_WEPOLL_INCLUDE_DIR}")
+  # Public: autolink/io/platform.hpp includes wepoll.h, and ws2_32 backs every
+  # socket call in the public io headers.
+  target_link_libraries(autolink PUBLIC autolink_wepoll ws2_32)
+else()
+  target_link_libraries(autolink PUBLIC atomic dl)
+endif()
+# lz4: pkg-config on POSIX, the CMake config that vcpkg exports on Windows.
+if(WIN32)
+  find_package(lz4 CONFIG REQUIRED)
+  target_link_libraries(autolink PRIVATE lz4::lz4)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LIBLZ4 REQUIRED liblz4)
+  target_include_directories(autolink PRIVATE ${LIBLZ4_INCLUDE_DIRS})
+  target_link_libraries(autolink PRIVATE ${LIBLZ4_LIBRARIES})
+endif()
 find_package(BZip2 REQUIRED)
-target_include_directories(autolink PRIVATE ${LIBLZ4_INCLUDE_DIRS})
-target_link_libraries(autolink PRIVATE ${LIBLZ4_LIBRARIES} BZip2::BZip2)
+target_link_libraries(autolink PRIVATE BZip2::BZip2)
 autolink_apply_fastdds(autolink)
 
-autocmake_binary(autolink_mainboard
-  SOURCES mainboard/mainboard.cpp mainboard/module_argument.cpp mainboard/module_controller.cpp
-  DEPENDENCIES autolink)
-set_target_properties(autolink_mainboard PROPERTIES OUTPUT_NAME mainboard)
+# The module runner parses GNU-style options (getopt.h/libgen.h) and is
+# POSIX-only; autoviz never links it.
+if(NOT WIN32)
+  autocmake_binary(autolink_mainboard
+    SOURCES mainboard/mainboard.cpp mainboard/module_argument.cpp mainboard/module_controller.cpp
+    DEPENDENCIES autolink)
+  set_target_properties(autolink_mainboard PROPERTIES OUTPUT_NAME mainboard)
+endif()
 
 if(AUTOLINK_BUILD_TOOLS)
   add_subdirectory(tools)

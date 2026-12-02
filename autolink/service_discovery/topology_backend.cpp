@@ -16,6 +16,27 @@
 
 #include "autolink/service_discovery/topology_backend.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <windows.h>
+// <windows.h> maps the Win32 message API onto DispatchMessageA, which collides
+// with LocalTopologyBackend::DispatchMessage.
+#if defined(DispatchMessage)
+#undef DispatchMessage
+#endif
+#if defined(ERROR)
+#undef ERROR
+#endif
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -23,10 +44,14 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 #include <vector>
 
 #include "autolink/common/global_data.hpp"
@@ -42,7 +67,82 @@ constexpr auto kHeartbeatInterval = std::chrono::seconds(1);
 constexpr auto kCleanupInterval = std::chrono::seconds(2);
 constexpr auto kProcessLease = std::chrono::seconds(5);
 constexpr auto kCompactInterval = std::chrono::seconds(10);
-constexpr off_t kMaxEventFileSize = 4 * 1024 * 1024;
+constexpr uintmax_t kMaxEventFileSize = 4u * 1024u * 1024u;
+
+// The event log is a plain descriptor file; flock() has no Windows equivalent,
+// so use LockFileEx on the CRT handle and OpenProcess for liveness there.
+#if defined(_WIN32)
+int OpenEventFile(const std::string& path, bool truncate) {
+    const int flags = truncate
+                          ? (_O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY)
+                          : (_O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY);
+    return ::_open(path.c_str(), flags, _S_IREAD | _S_IWRITE);
+}
+
+void CloseEventFile(int fd) {
+    ::_close(fd);
+}
+
+int64_t WriteEventFile(int fd, const std::string& line) {
+    return ::_write(fd, line.data(), static_cast<unsigned int>(line.size()));
+}
+
+bool LockEventFile(int fd) {
+    OVERLAPPED overlapped = {};
+    return ::LockFileEx(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)),
+                        LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD,
+                        &overlapped) != 0;
+}
+
+void UnlockEventFile(int fd) {
+    OVERLAPPED overlapped = {};
+    ::UnlockFileEx(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), 0, MAXDWORD,
+                   MAXDWORD, &overlapped);
+}
+
+bool IsProcessAlive(int process_id) {
+    HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                   static_cast<DWORD>(process_id));
+    if (process == nullptr) {
+        // Access denied still proves that the pid exists.
+        return ::GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD exit_code = 0;
+    const bool alive = ::GetExitCodeProcess(process, &exit_code) != 0 &&
+                       exit_code == STILL_ACTIVE;
+    ::CloseHandle(process);
+    return alive;
+}
+#else
+int OpenEventFile(const std::string& path, bool truncate) {
+    const int flags = truncate ? (O_WRONLY | O_CREAT | O_TRUNC)
+                               : (O_WRONLY | O_CREAT | O_APPEND);
+    return ::open(path.c_str(), flags, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+}
+
+void CloseEventFile(int fd) {
+    ::close(fd);
+}
+
+int64_t WriteEventFile(int fd, const std::string& line) {
+    return static_cast<int64_t>(::write(fd, line.data(), line.size()));
+}
+
+bool LockEventFile(int fd) {
+    return ::flock(fd, LOCK_EX) == 0;
+}
+
+void UnlockEventFile(int fd) {
+    ::flock(fd, LOCK_UN);
+}
+
+bool IsProcessAlive(int process_id) {
+    if (::kill(process_id, 0) == 0) {
+        return true;
+    }
+    return errno != ESRCH;
+}
+#endif
 
 // Local-file topology replays the whole event log on Start. Skip JOIN/state
 // updates for PIDs that no longer exist on this host so stale message types
@@ -56,10 +156,7 @@ bool IsLocalProcessAlive(const std::string& host_name, int process_id,
         // Local backend is same-host discovery; treat other hosts as unknown.
         return true;
     }
-    if (kill(process_id, 0) == 0) {
-        return true;
-    }
-    return errno != ESRCH;
+    return IsProcessAlive(process_id);
 }
 
 std::string ToHex(const std::string& input) {
@@ -145,23 +242,22 @@ bool LocalTopologyBackend::Publish(const proto::ChangeMsg& msg) {
     const std::string line = ToHex(payload) + "\n";
 
     std::lock_guard<std::mutex> lock(publish_mutex_);
-    const int fd = open(event_file_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND,
-                        S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    const int fd = OpenEventFile(event_file_path_, false);
     if (fd < 0) {
         AERROR << "Failed to open topology backend file: " << event_file_path_;
         return false;
     }
-    if (flock(fd, LOCK_EX) != 0) {
-        close(fd);
+    if (!LockEventFile(fd)) {
+        CloseEventFile(fd);
         AERROR << "Failed to lock topology backend file.";
         return false;
     }
 
-    const ssize_t write_size = write(fd, line.data(), line.size());
-    flock(fd, LOCK_UN);
-    close(fd);
+    const int64_t write_size = WriteEventFile(fd, line);
+    UnlockEventFile(fd);
+    CloseEventFile(fd);
 
-    if (write_size != static_cast<ssize_t>(line.size())) {
+    if (write_size != static_cast<int64_t>(line.size())) {
         AERROR << "Failed to write topology backend event.";
         return false;
     }
@@ -328,8 +424,9 @@ void LocalTopologyBackend::CleanupStaleProcesses() {
 }
 
 void LocalTopologyBackend::MaybeCompactEventFile() {
-    struct stat st = {};
-    if (stat(event_file_path_.c_str(), &st) != 0 || st.st_size <= kMaxEventFileSize) {
+    std::error_code ec;
+    const uintmax_t file_size = std::filesystem::file_size(event_file_path_, ec);
+    if (ec || file_size <= kMaxEventFileSize) {
         return;
     }
 
@@ -344,13 +441,12 @@ void LocalTopologyBackend::MaybeCompactEventFile() {
     }
 
     std::lock_guard<std::mutex> write_lock(publish_mutex_);
-    const int fd = open(event_file_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC,
-                        S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    const int fd = OpenEventFile(event_file_path_, true);
     if (fd < 0) {
         return;
     }
-    if (flock(fd, LOCK_EX) != 0) {
-        close(fd);
+    if (!LockEventFile(fd)) {
+        CloseEventFile(fd);
         return;
     }
 
@@ -361,14 +457,14 @@ void LocalTopologyBackend::MaybeCompactEventFile() {
             continue;
         }
         const std::string line = ToHex(payload) + "\n";
-        const ssize_t write_size = write(fd, line.data(), line.size());
-        if (write_size == static_cast<ssize_t>(line.size())) {
+        const int64_t write_size = WriteEventFile(fd, line);
+        if (write_size == static_cast<int64_t>(line.size())) {
             snapshot_size += static_cast<std::streamoff>(line.size());
         }
     }
 
-    flock(fd, LOCK_UN);
-    close(fd);
+    UnlockEventFile(fd);
+    CloseEventFile(fd);
     read_offset_ = snapshot_size;
 }
 

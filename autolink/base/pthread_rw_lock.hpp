@@ -16,6 +16,12 @@
 
 #pragma once
 
+#if defined(_WIN32)
+#include <shared_mutex>
+#else
+#include <pthread.h>
+#endif
+
 #include <thread>
 
 #include "autolink/base/rw_lock_guard.hpp"
@@ -29,6 +35,17 @@ class PthreadRWLock
     friend class WriteLockGuard<PthreadRWLock>;
 
 public:
+#if defined(_WIN32)
+    // Windows has no POSIX rwlock; std::shared_mutex gives the same
+    // shared/exclusive semantics. The writer-preference hint only exists on
+    // Linux, so the flag is intentionally ignored here.
+    explicit PthreadRWLock(bool writer) {
+        (void)writer;
+    }
+    PthreadRWLock() : PthreadRWLock(true) {}
+
+    ~PthreadRWLock() = default;
+#else
     explicit PthreadRWLock(bool writer) {
         pthread_rwlockattr_init(&rwlock_attr_);
         if (writer) {
@@ -48,6 +65,7 @@ public:
         pthread_rwlock_destroy(&rwlock_);
         pthread_rwlockattr_destroy(&rwlock_attr_);
     }
+#endif
 
     void ReadLock();
     void ReadUnlock();
@@ -58,10 +76,31 @@ public:
 private:
     PthreadRWLock(const PthreadRWLock& other) = delete;
     PthreadRWLock& operator=(const PthreadRWLock& other) = delete;
+#if defined(_WIN32)
+    std::shared_mutex rwlock_;
+#else
     pthread_rwlock_t rwlock_;
     pthread_rwlockattr_t rwlock_attr_;
+#endif
 };
 
+#if defined(_WIN32)
+inline void PthreadRWLock::ReadLock() {
+    rwlock_.lock_shared();
+}
+
+inline void PthreadRWLock::ReadUnlock() {
+    rwlock_.unlock_shared();
+}
+
+inline void PthreadRWLock::WriteLock() {
+    rwlock_.lock();
+}
+
+inline void PthreadRWLock::WriteUnlock() {
+    rwlock_.unlock();
+}
+#else
 inline void PthreadRWLock::ReadLock() {
     pthread_rwlock_rdlock(&rwlock_);
 }
@@ -77,6 +116,7 @@ inline void PthreadRWLock::WriteLock() {
 inline void PthreadRWLock::WriteUnlock() {
     pthread_rwlock_unlock(&rwlock_);
 }
+#endif
 
 }  // namespace base
 }  // namespace autolink

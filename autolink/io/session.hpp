@@ -16,13 +16,9 @@
 
 #pragma once
 
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-
 #include <memory>
 
+#include "autolink/io/platform.hpp"
 #include "autolink/io/poll_handler.hpp"
 
 namespace autolink {
@@ -35,10 +31,10 @@ public:
     using PollHandlerPtr = std::unique_ptr<PollHandler>;
 
     Session();
-    explicit Session(int fd);
+    explicit Session(SocketHandle fd);
     virtual ~Session() = default;
 
-    int Socket(int domain, int type, int protocol);
+    SocketHandle Socket(int domain, int type, int protocol);
     int Listen(int backlog);
     int Bind(const struct sockaddr* addr, socklen_t addrlen);
     SessionPtr Accept(struct sockaddr* addr, socklen_t* addrlen);
@@ -48,30 +44,30 @@ public:
     // timeout_ms < 0, keep trying until the operation is successfully
     // timeout_ms == 0, try once
     // timeout_ms > 0, keep trying while there is still time left
-    ssize_t Recv(void* buf, size_t len, int flags, int timeout_ms = -1);
-    ssize_t RecvFrom(void* buf, size_t len, int flags,
-                     struct sockaddr* src_addr, socklen_t* addrlen,
-                     int timeout_ms = -1);
+    SsizeT Recv(void* buf, size_t len, int flags, int timeout_ms = -1);
+    SsizeT RecvFrom(void* buf, size_t len, int flags,
+                    struct sockaddr* src_addr, socklen_t* addrlen,
+                    int timeout_ms = -1);
 
-    ssize_t Send(const void* buf, size_t len, int flags, int timeout_ms = -1);
-    ssize_t SendTo(const void* buf, size_t len, int flags,
-                   const struct sockaddr* dest_addr, socklen_t addrlen,
-                   int timeout_ms = -1);
+    SsizeT Send(const void* buf, size_t len, int flags, int timeout_ms = -1);
+    SsizeT SendTo(const void* buf, size_t len, int flags,
+                  const struct sockaddr* dest_addr, socklen_t addrlen,
+                  int timeout_ms = -1);
 
-    ssize_t Read(void* buf, size_t count, int timeout_ms = -1);
-    ssize_t Write(const void* buf, size_t count, int timeout_ms = -1);
+    SsizeT Read(void* buf, size_t count, int timeout_ms = -1);
+    SsizeT Write(const void* buf, size_t count, int timeout_ms = -1);
 
-    int fd() const {
+    SocketHandle fd() const {
         return fd_;
     }
 
 private:
-    void set_fd(int fd) {
+    void set_fd(SocketHandle fd) {
         fd_ = fd;
         poll_handler_->set_fd(fd);
     }
 
-    int fd_;
+    SocketHandle fd_;
     PollHandlerPtr poll_handler_;
 };
 

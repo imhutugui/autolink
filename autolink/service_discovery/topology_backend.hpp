@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <ios>
 #include <mutex>
@@ -85,7 +86,9 @@ private:
     std::mutex subscribers_mutex_;
     std::unordered_map<int64_t, Subscriber> subscribers_;
     std::mutex publish_mutex_;
-    std::string event_file_path_ = "/tmp/autolink_topology_events.log";
+    std::string event_file_path_ =
+        (std::filesystem::temp_directory_path() / "autolink_topology_events.log")
+            .string();
     std::streamoff read_offset_ = 0;
     std::chrono::steady_clock::time_point next_heartbeat_at_;
     std::chrono::steady_clock::time_point next_cleanup_at_;

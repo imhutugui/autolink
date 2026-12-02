@@ -16,10 +16,13 @@
 
 #pragma once
 
+#if !defined(_WIN32)
 #include <sys/types.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 #include "autolink/common/macros.hpp"
 #include "autolink/transport/shm/notifier_base.hpp"
@@ -55,7 +58,12 @@ private:
     bool Remove();
     void Reset();
 
+#if defined(_WIN32)
+    std::string shm_name_;
+    void* map_handle_ = nullptr;
+#else
     key_t key_ = 0;
+#endif
     void* managed_shm_ = nullptr;
     size_t shm_size_ = 0;
     Indicator* indicator_ = nullptr;

@@ -16,10 +16,10 @@
 
 #pragma once
 
-#include <sys/epoll.h>
-
 #include <cstdint>
 #include <functional>
+
+#include "autolink/io/platform.hpp"
 
 namespace autolink {
 namespace io {
@@ -31,16 +31,16 @@ struct PollResponse {
 };
 
 struct PollRequest {
-    int fd = -1;
+    SocketHandle fd = kInvalidSocket;
     uint32_t events = 0;
     int timeout_ms = -1;
     std::function<void(const PollResponse&)> callback = nullptr;
 };
 
 struct PollCtrlParam {
-    int operation;
-    int fd;
-    epoll_event event;
+    int operation = 0;
+    SocketHandle fd = kInvalidSocket;
+    epoll_event event{};
 };
 
 }  // namespace io

@@ -17,7 +17,9 @@
 #pragma once
 
 #include <google/protobuf/arena.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>

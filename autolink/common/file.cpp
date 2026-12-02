@@ -14,8 +14,50 @@
  * limitations under the License.
  *****************************************************************************/
 
+// The MSVC CRT reports open/getcwd/write as deprecated ISO names; this file
+// deliberately uses the POSIX spellings on both platforms.
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "autolink/common/file.hpp"
 
+#include <cerrno>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <windows.h>
+// <windows.h> turns these two API names into their A/W variants, but they are
+// part of this header's public interface.
+#if defined(CopyFile)
+#undef CopyFile
+#endif
+#if defined(DeleteFile)
+#undef DeleteFile
+#endif
+// <wingdi.h> brings ERROR back as a macro, which breaks ALOG_MODULE's severity
+// token pasting; autolink/common/log.hpp drops it for the same reason.
+#if defined(ERROR)
+#undef ERROR
+#endif
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -23,11 +65,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-
-#include <cerrno>
-#include <cstddef>
-#include <fstream>
-#include <string>
+#endif
 
 #include "google/protobuf/util/json_util.h"
 #include "nlohmann/json.hpp"
@@ -41,6 +79,152 @@ using std::istreambuf_iterator;
 using std::string;
 using std::vector;
 
+namespace {
+
+#if defined(_WIN32)
+
+constexpr int kOpenReadOnly = _O_RDONLY | _O_BINARY;
+constexpr int kOpenWriteOnly = _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY;
+constexpr int kCreateFileMode = _S_IREAD | _S_IWRITE;
+// Path lists in the environment are separated by ';' on Windows.
+constexpr char kPathListSeparator = ';';
+// Win32 accepts '/' as a separator, and autolink builds paths with it
+// everywhere, so join with '/' on both platforms.
+constexpr char kPreferredSeparator = '/';
+
+inline void CloseFileDescriptor(int fd) { _close(fd); }
+
+inline bool IsPathSeparator(char c) { return c == '/' || c == '\\'; }
+
+/**
+ * @brief Iterates over a directory with FindFirstFile/FindNextFile.
+ */
+class DirEntryReader {
+public:
+    explicit DirEntryReader(const std::string& directory) {
+        const std::string pattern = directory + "/*";
+        handle_ = FindFirstFileA(pattern.c_str(), &data_);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            handle_ = nullptr;
+        }
+    }
+
+    ~DirEntryReader() {
+        if (handle_ != nullptr) {
+            FindClose(handle_);
+        }
+    }
+
+    DirEntryReader(const DirEntryReader&) = delete;
+    DirEntryReader& operator=(const DirEntryReader&) = delete;
+
+    bool IsValid() const { return handle_ != nullptr; }
+
+    bool Next() {
+        if (handle_ == nullptr) {
+            return false;
+        }
+        if (first_) {
+            first_ = false;
+            return true;
+        }
+        return FindNextFileA(handle_, &data_) != 0;
+    }
+
+    const char* name() const { return data_.cFileName; }
+
+    // Same values as the DT_* constants in <dirent.h>.
+    unsigned char type() const {
+        return (data_.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? DT_DIR
+                                                                       : DT_REG;
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+    WIN32_FIND_DATAA data_ = {};
+    bool first_ = true;
+};
+
+inline bool CreateOneDirectory(const char* path) {
+    if (CreateDirectoryA(path, nullptr) != 0) {
+        return true;
+    }
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+inline bool RemoveOneFile(const char* path) { return DeleteFileA(path) != 0; }
+
+inline bool RemoveOneDirectory(const char* path) {
+    return RemoveDirectoryA(path) != 0;
+}
+
+#else  // !defined(_WIN32)
+
+constexpr int kOpenReadOnly = O_RDONLY;
+constexpr int kOpenWriteOnly = O_WRONLY | O_CREAT | O_TRUNC;
+constexpr mode_t kCreateFileMode = S_IRWXU;
+constexpr char kPathListSeparator = ':';
+constexpr char kPreferredSeparator = '/';
+
+inline void CloseFileDescriptor(int fd) { close(fd); }
+
+inline bool IsPathSeparator(char c) { return c == '/'; }
+
+/**
+ * @brief Iterates over a directory with opendir/readdir.
+ */
+class DirEntryReader {
+public:
+    explicit DirEntryReader(const std::string& directory)
+        : dir_(opendir(directory.c_str())) {}
+
+    ~DirEntryReader() {
+        if (dir_ != nullptr) {
+            closedir(dir_);
+        }
+    }
+
+    DirEntryReader(const DirEntryReader&) = delete;
+    DirEntryReader& operator=(const DirEntryReader&) = delete;
+
+    bool IsValid() const { return dir_ != nullptr; }
+
+    bool Next() {
+        if (dir_ == nullptr) {
+            return false;
+        }
+        entry_ = readdir(dir_);
+        return entry_ != nullptr;
+    }
+
+    const char* name() const { return entry_->d_name; }
+
+    unsigned char type() const { return entry_->d_type; }
+
+private:
+    DIR* dir_ = nullptr;
+    struct dirent* entry_ = nullptr;
+};
+
+inline bool CreateOneDirectory(const char* path) {
+    if (mkdir(path, S_IRWXU) == 0) {
+        return true;
+    }
+    return errno == EEXIST;
+}
+
+inline bool RemoveOneFile(const char* path) { return remove(path) == 0; }
+
+inline bool RemoveOneDirectory(const char* path) { return remove(path) == 0; }
+
+#endif
+
+bool IsDotOrDotDot(const char* name) {
+    return std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0;
+}
+
+}  // namespace
+
 bool SetProtoToASCIIFile(const google::protobuf::Message& message,
                          int file_descriptor) {
     using google::protobuf::TextFormat;
@@ -53,13 +237,17 @@ bool SetProtoToASCIIFile(const google::protobuf::Message& message,
     ZeroCopyOutputStream* output = new FileOutputStream(file_descriptor);
     bool success = TextFormat::Print(message, output);
     delete output;
-    close(file_descriptor);
+    CloseFileDescriptor(file_descriptor);
     return success;
 }
 
 bool SetProtoToASCIIFile(const google::protobuf::Message& message,
                          const std::string& file_name) {
-    int fd = open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRWXU);
+#if defined(_WIN32)
+    int fd = _open(file_name.c_str(), kOpenWriteOnly, kCreateFileMode);
+#else
+    int fd = open(file_name.c_str(), kOpenWriteOnly, kCreateFileMode);
+#endif
     if (fd < 0) {
         AERROR << "Unable to open file " << file_name << " to write.";
         return false;
@@ -69,20 +257,29 @@ bool SetProtoToASCIIFile(const google::protobuf::Message& message,
 
 bool SetStringToASCIIFile(const std::string& content,
                           const std::string& file_name) {
-    int fd = open(file_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRWXU);
+#if defined(_WIN32)
+    int fd = _open(file_name.c_str(), kOpenWriteOnly, kCreateFileMode);
+#else
+    int fd = open(file_name.c_str(), kOpenWriteOnly, kCreateFileMode);
+#endif
     if (fd < 0) {
         AERROR << "Unable to open file " << file_name << " to write.";
         return false;
     }
     // Write the string data to the file
-    ssize_t bytes_written = write(fd, content.c_str(), content.size());
+#if defined(_WIN32)
+    const int bytes_written = _write(
+        fd, content.c_str(), static_cast<unsigned int>(content.size()));
+#else
+    const ssize_t bytes_written = write(fd, content.c_str(), content.size());
+#endif
     if (bytes_written < 0) {
         AERROR << "Failed to write to file.";
-        close(fd);  // Ensure the file descriptor is closed even on error
+        CloseFileDescriptor(fd);  // Close even on error
         return false;
     }
 
-    close(fd);  // Close the file descriptor
+    CloseFileDescriptor(fd);
 
     return true;
 }
@@ -92,7 +289,11 @@ bool GetProtoFromASCIIFile(const std::string& file_name,
     using google::protobuf::TextFormat;
     using google::protobuf::io::FileInputStream;
     using google::protobuf::io::ZeroCopyInputStream;
-    int file_descriptor = open(file_name.c_str(), O_RDONLY);
+#if defined(_WIN32)
+    int file_descriptor = _open(file_name.c_str(), kOpenReadOnly);
+#else
+    int file_descriptor = open(file_name.c_str(), kOpenReadOnly);
+#endif
     if (file_descriptor < 0) {
         AERROR << "Failed to open file " << file_name << " in text mode.";
         // Failed to open;
@@ -105,7 +306,7 @@ bool GetProtoFromASCIIFile(const std::string& file_name,
         AERROR << "Failed to parse file " << file_name << " as text proto.";
     }
     delete input;
-    close(file_descriptor);
+    CloseFileDescriptor(file_descriptor);
     return success;
 }
 
@@ -192,42 +393,76 @@ std::string GetAbsolutePath(const std::string& prefix,
         return prefix;
     }
     // If prefix is empty or relative_path is already absolute.
-    if (prefix.empty() || relative_path.front() == '/') {
+    if (prefix.empty() || PathIsAbsolute(relative_path)) {
         return relative_path;
     }
 
-    if (prefix.back() == '/') {
+    if (IsPathSeparator(prefix.back())) {
         return prefix + relative_path;
     }
-    return prefix + "/" + relative_path;
+    return prefix + kPreferredSeparator + relative_path;
 }
 
 bool PathExists(const std::string& path) {
+#if defined(_WIN32)
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
     struct stat info;
     return stat(path.c_str(), &info) == 0;
+#endif
 }
 
 bool PathIsAbsolute(const std::string& path) {
     if (path.empty()) {
         return false;
     }
+#if defined(_WIN32)
+    // "C:\dir", "C:/dir", "\dir" or "/dir".
+    if (path.size() > 1 && path[1] == ':') {
+        return true;
+    }
+    return IsPathSeparator(path.front());
+#else
     return path.front() == '/';
+#endif
 }
 
 bool DirectoryExists(const std::string& directory_path) {
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesA(directory_path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
     struct stat info;
     return stat(directory_path.c_str(), &info) == 0 && (info.st_mode & S_IFDIR);
+#endif
 }
 
 std::vector<std::string> Glob(const std::string& pattern) {
-    glob_t globs = {};
     std::vector<std::string> results;
+#if defined(_WIN32)
+    // Win32 wildcard matching, which is what FindFirstFile implements.
+    WIN32_FIND_DATAA data = {};
+    HANDLE handle = FindFirstFileA(pattern.c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return results;
+    }
+    const std::string::size_type pos = pattern.find_last_of("/\\");
+    const std::string prefix =
+        (pos == std::string::npos) ? std::string() : pattern.substr(0, pos + 1);
+    do {
+        results.emplace_back(prefix + data.cFileName);
+    } while (FindNextFileA(handle, &data) != 0);
+    FindClose(handle);
+#else
+    glob_t globs = {};
     if (glob(pattern.c_str(), GLOB_TILDE, nullptr, &globs) == 0) {
         for (size_t i = 0; i < globs.gl_pathc; ++i) {
             results.emplace_back(globs.gl_pathv[i]);
         }
     }
     globfree(&globs);
+#endif
     return results;
 }
 
@@ -235,6 +470,13 @@ bool CopyFile(const std::string& from, const std::string& to) {
     std::ifstream src(from, std::ios::binary);
     if (!src) {
         AWARN << "Source path could not be normally opened: " << from;
+#if defined(_WIN32)
+        if (::CopyFileA(from.c_str(), to.c_str(), FALSE) != 0) {
+            return true;
+        }
+        ADEBUG << "Copy error, GetLastError returns " << GetLastError();
+        return false;
+#else
         std::string command = "cp -r " + from + " " + to;
         ADEBUG << command;
         const int ret = std::system(command.c_str());
@@ -245,6 +487,7 @@ bool CopyFile(const std::string& from, const std::string& to) {
             ADEBUG << "Copy error, command returns " << ret;
             return false;
         }
+#endif
     }
 
     std::ofstream dst(to, std::ios::binary);
@@ -258,23 +501,22 @@ bool CopyFile(const std::string& from, const std::string& to) {
 }
 
 bool CopyDir(const std::string& from, const std::string& to) {
-    DIR* directory = opendir(from.c_str());
-    if (directory == nullptr) {
+    DirEntryReader directory(from);
+    if (!directory.IsValid()) {
         AERROR << "Cannot open directory " << from;
         return false;
     }
 
     bool ret = true;
     if (EnsureDirectory(to)) {
-        struct dirent* entry;
-        while ((entry = readdir(directory)) != nullptr) {
+        while (directory.Next()) {
             // skip directory_path/. and directory_path/..
-            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
+            if (IsDotOrDotDot(directory.name())) {
                 continue;
             }
-            const std::string sub_path_from = from + "/" + entry->d_name;
-            const std::string sub_path_to = to + "/" + entry->d_name;
-            if (entry->d_type == DT_DIR) {
+            const std::string sub_path_from = from + "/" + directory.name();
+            const std::string sub_path_to = to + "/" + directory.name();
+            if (directory.type() == DT_DIR) {
                 ret &= CopyDir(sub_path_from, sub_path_to);
             } else {
                 ret &= CopyFile(sub_path_from, sub_path_to);
@@ -284,7 +526,6 @@ bool CopyDir(const std::string& from, const std::string& to) {
         AERROR << "Cannot create target directory " << to;
         ret = false;
     }
-    closedir(directory);
     return ret;
 }
 
@@ -294,115 +535,111 @@ bool Copy(const std::string& from, const std::string& to) {
 
 bool EnsureDirectory(const std::string& directory_path) {
     std::string path = directory_path;
-    for (size_t i = 1; i < directory_path.size(); ++i) {
-        if (directory_path[i] == '/') {
-            // Whenever a '/' is encountered, create a temporary view from
+    size_t start = 1;
+#if defined(_WIN32)
+    // Skip the "C:" drive prefix so that it is never created on its own.
+    if (directory_path.size() > 1 && directory_path[1] == ':') {
+        start = 2;
+    }
+#endif
+    for (size_t i = start; i < directory_path.size(); ++i) {
+        if (IsPathSeparator(directory_path[i])) {
+            // Whenever a separator is encountered, create a temporary view from
             // the start of the path to the character right before this.
             path[i] = 0;
 
-            if (mkdir(path.c_str(), S_IRWXU) != 0) {
-                if (errno != EEXIST) {
-                    return false;
-                }
+            if (!CreateOneDirectory(path.c_str())) {
+                return false;
             }
 
             // Revert the temporary view back to the original.
-            path[i] = '/';
+            path[i] = directory_path[i];
         }
     }
 
     // Make the final (full) directory.
-    if (mkdir(path.c_str(), S_IRWXU) != 0) {
-        if (errno != EEXIST) {
-            return false;
-        }
-    }
-
-    return true;
+    return CreateOneDirectory(path.c_str());
 }
 
 bool RemoveAllFiles(const std::string& directory_path) {
-    DIR* directory = opendir(directory_path.c_str());
-    if (directory == nullptr) {
+    DirEntryReader directory(directory_path);
+    if (!directory.IsValid()) {
         AERROR << "Cannot open directory " << directory_path;
         return false;
     }
 
-    struct dirent* file;
-    while ((file = readdir(directory)) != nullptr) {
+    while (directory.Next()) {
         // skip directory_path/. and directory_path/..
-        if (!strcmp(file->d_name, ".") || !strcmp(file->d_name, "..")) {
+        if (IsDotOrDotDot(directory.name())) {
             continue;
         }
         // build the path for each file in the folder
-        std::string file_path = directory_path + "/" + file->d_name;
-        if (unlink(file_path.c_str()) < 0) {
+        std::string file_path = directory_path + "/" + directory.name();
+        if (!RemoveOneFile(file_path.c_str())) {
             AERROR << "Fail to remove file " << file_path << ": "
-                   << strerror(errno);
-            closedir(directory);
+                   << std::strerror(errno);
             return false;
         }
     }
-    closedir(directory);
     return true;
 }
 
 std::vector<std::string> ListSubPaths(const std::string& directory_path,
                                       const unsigned char d_type) {
     std::vector<std::string> result;
-    DIR* directory = opendir(directory_path.c_str());
-    if (directory == nullptr) {
+    DirEntryReader directory(directory_path);
+    if (!directory.IsValid()) {
         AERROR << "Cannot open directory " << directory_path;
         return result;
     }
 
-    struct dirent* entry;
-    while ((entry = readdir(directory)) != nullptr) {
+    while (directory.Next()) {
         // Skip "." and "..".
-        if (entry->d_type == d_type && strcmp(entry->d_name, ".") != 0 &&
-            strcmp(entry->d_name, "..") != 0) {
-            result.emplace_back(entry->d_name);
+        if (directory.type() == d_type && !IsDotOrDotDot(directory.name())) {
+            result.emplace_back(directory.name());
         }
     }
-    closedir(directory);
     return result;
 }
 
 size_t FindPathByPattern(const std::string& base_path, const std::string& patt,
                          const unsigned char d_type, const bool recursive,
                          std::vector<std::string>* result_list) {
-    DIR* directory = opendir(base_path.c_str());
+    DirEntryReader directory(base_path);
     size_t result_cnt = 0;
-    if (directory == nullptr) {
+    if (!directory.IsValid()) {
         AWARN << "cannot open directory " << base_path;
         return result_cnt;
     }
-    struct dirent* entry;
-    for (entry = readdir(directory); entry != nullptr;
-         entry = readdir(directory)) {
-        std::string entry_path = base_path + "/" + std::string(entry->d_name);
+    while (directory.Next()) {
+        std::string entry_path = base_path + "/" + std::string(directory.name());
         // skip `.` and `..`
-        if (strcmp(entry->d_name, ".") != 0 &&
-            strcmp(entry->d_name, "..") != 0) {
+        if (!IsDotOrDotDot(directory.name())) {
             // TODO(liangjinping): support regex or glob or other pattern mode
-            if ((patt == "" || strcmp(entry->d_name, patt.c_str()) == 0) &&
-                entry->d_type == d_type) {
+            if ((patt == "" || patt == directory.name()) &&
+                directory.type() == d_type) {
                 // found
                 result_list->emplace_back(entry_path);
                 ++result_cnt;
             }
-            if (recursive && (entry->d_type == DT_DIR)) {
+            if (recursive && (directory.type() == DT_DIR)) {
                 result_cnt += FindPathByPattern(entry_path, patt, d_type,
                                                 recursive, result_list);
             }
         }
     }
-    closedir(directory);
     return result_cnt;
 }
 
 std::string GetDirName(const std::string& path) {
     std::string::size_type end = path.rfind('/');
+#if defined(_WIN32)
+    const std::string::size_type win_end = path.rfind('\\');
+    if (end == std::string::npos ||
+        (win_end != std::string::npos && win_end > end)) {
+        end = win_end;
+    }
+#endif
     if (end == std::string::npos) {
         // not found, return current dir
         return ".";
@@ -412,10 +649,17 @@ std::string GetDirName(const std::string& path) {
 
 std::string GetFileName(const std::string& path, const bool remove_extension) {
     std::string::size_type start = path.rfind('/');
+#if defined(_WIN32)
+    const std::string::size_type win_start = path.rfind('\\');
+    if (start == std::string::npos ||
+        (win_start != std::string::npos && win_start > start)) {
+        start = win_start;
+    }
+#endif
     if (start == std::string::npos) {
         start = 0;
     } else {
-        // Move to the next char after '/'.
+        // Move to the next char after the separator.
         ++start;
     }
 
@@ -474,13 +718,13 @@ bool GetFilePathWithEnv(const std::string& path, const std::string& env_var,
     size_t begin = 0;
     size_t index;
     do {
-        index = env_path.find(':', begin);
+        index = env_path.find(kPathListSeparator, begin);
         auto p = env_path.substr(begin, index - begin);
         if (p.empty()) {
             continue;
         }
-        if (p.back() != '/') {
-            p += '/' + path;
+        if (!IsPathSeparator(p.back())) {
+            p += kPreferredSeparator + path;
         } else {
             p += path;
         }
@@ -494,11 +738,28 @@ bool GetFilePathWithEnv(const std::string& path, const std::string& env_var,
 }
 
 std::string GetCurrentPath() {
+#if defined(_WIN32)
+    char tmp[_MAX_PATH];
+    return _getcwd(tmp, sizeof(tmp)) ? std::string(tmp) : std::string("");
+#else
     char tmp[PATH_MAX];
     return getcwd(tmp, sizeof(tmp)) ? std::string(tmp) : std::string("");
+#endif
 }
 
 bool GetType(const string& filename, FileType* type) {
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesA(filename.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        *type = TYPE_DIR;
+    } else {
+        *type = TYPE_FILE;
+    }
+    return true;
+#else
     struct stat stat_buf;
     if (lstat(filename.c_str(), &stat_buf) != 0) {
         return false;
@@ -512,6 +773,7 @@ bool GetType(const string& filename, FileType* type) {
         return false;
     }
     return true;
+#endif
 }
 
 bool DeleteFile(const string& filename) {
@@ -523,47 +785,58 @@ bool DeleteFile(const string& filename) {
         return false;
     }
     if (type == TYPE_FILE) {
-        if (remove(filename.c_str()) != 0) {
+        if (!RemoveOneFile(filename.c_str())) {
             AERROR << "failed to remove file: " << filename;
             return false;
         }
         return true;
     }
-    DIR* dir = opendir(filename.c_str());
-    if (dir == nullptr) {
+    DirEntryReader dir(filename);
+    if (!dir.IsValid()) {
         AWARN << "failed to opendir: " << filename;
         return false;
     }
-    dirent* dir_info = nullptr;
-    while ((dir_info = readdir(dir)) != nullptr) {
-        if (strcmp(dir_info->d_name, ".") == 0 ||
-            strcmp(dir_info->d_name, "..") == 0) {
+    while (dir.Next()) {
+        if (IsDotOrDotDot(dir.name())) {
             continue;
         }
-        string temp_file = filename + "/" + string(dir_info->d_name);
+        string temp_file = filename + "/" + string(dir.name());
         FileType temp_type;
         if (!GetType(temp_file, &temp_type)) {
             AWARN << "failed to get file type: " << temp_file;
-            closedir(dir);
             return false;
         }
-        if (type == TYPE_DIR) {
-            DeleteFile(temp_file);
+        if (temp_type == TYPE_DIR) {
+            if (!DeleteFile(temp_file)) {
+                return false;
+            }
+        } else if (!RemoveOneFile(temp_file.c_str())) {
+            AERROR << "failed to remove file: " << temp_file;
+            return false;
         }
-        remove(temp_file.c_str());
     }
-    closedir(dir);
-    remove(filename.c_str());
+    if (!RemoveOneDirectory(filename.c_str())) {
+        AERROR << "failed to remove dir: " << filename;
+        return false;
+    }
     return true;
 }
 
 bool CreateDir(const string& dir) {
+#if defined(_WIN32)
+    if (CreateDirectoryA(dir.c_str(), nullptr) == 0) {
+        AWARN << "failed to create dir. [dir: " << dir
+              << "] [err: " << GetLastError() << "]";
+        return false;
+    }
+#else
     int ret = mkdir(dir.c_str(), S_IRWXU | S_IRWXG | S_IRWXO);
     if (ret != 0) {
         AWARN << "failed to create dir. [dir: " << dir
-              << "] [err: " << strerror(errno) << "]";
+              << "] [err: " << std::strerror(errno) << "]";
         return false;
     }
+#endif
     return true;
 }
 

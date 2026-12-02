@@ -18,7 +18,9 @@
 
 #include <cstdint>
 #include <ctime>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -113,8 +115,18 @@ inline uint64_t GpsToUnixNanoseconds(uint64_t gps_nanoseconds) {
 inline uint64_t StringToUnixSeconds(
     const std::string& time_str,
     const std::string& format_str = "%Y-%m-%d %H:%M:%S") {
-    tm tmp_time;
+    tm tmp_time = {};
+#if defined(_WIN32)
+    // MSVC has no strptime(); std::get_time understands the %Y-%m-%d style
+    // directives this helper is used with.
+    std::istringstream time_stream(time_str);
+    time_stream >> std::get_time(&tmp_time, format_str.c_str());
+    if (time_stream.fail()) {
+        return 0;
+    }
+#else
     strptime(time_str.c_str(), format_str.c_str(), &tmp_time);
+#endif
     tmp_time.tm_isdst = -1;
     time_t time = mktime(&tmp_time);
     return static_cast<uint64_t>(time);
@@ -124,8 +136,12 @@ inline std::string UnixSecondsToString(
     uint64_t unix_seconds,
     const std::string& format_str = "%Y-%m-%d-%H:%M:%S") {
     std::time_t t = unix_seconds;
-    struct tm ptm;
+    struct tm ptm = {};
+#if defined(_WIN32)
+    struct tm* ret = (localtime_s(&ptm, &t) == 0) ? &ptm : nullptr;
+#else
     struct tm* ret = localtime_r(&t, &ptm);
+#endif
     if (ret == nullptr) {
         return std::string("");
     }

@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include <arpa/inet.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +23,21 @@
 
 namespace autolink {
 namespace message {
+
+namespace detail {
+
+// The wire format is big-endian. Doing the swap explicitly keeps this header
+// free of <arpa/inet.h>/<winsock2.h>, whose include order fights <windows.h>.
+inline uint32_t HostToBigEndian32(uint32_t value) {
+    return ((value & 0x000000FFu) << 24) | ((value & 0x0000FF00u) << 8) |
+           ((value & 0x00FF0000u) >> 8) | ((value & 0xFF000000u) >> 24);
+}
+
+inline uint32_t BigEndianToHost32(uint32_t value) {
+    return HostToBigEndian32(value);
+}
+
+}  // namespace detail
 
 class MessageHeader
 {
@@ -124,7 +137,7 @@ public:
 
 private:
     void Convert32ToArray(uint32_t input, char* output) {
-        uint32_t n = htonl(input);
+        uint32_t n = detail::HostToBigEndian32(input);
         memcpy(static_cast<void*>(output), static_cast<const void*>(&n),
                sizeof(n));
     }
@@ -141,7 +154,7 @@ private:
         uint32_t n = 0;
         memcpy(static_cast<void*>(&n), static_cast<const void*>(input),
                sizeof(n));
-        return ntohl(n);
+        return detail::BigEndianToHost32(n);
     }
 
     uint64_t ConvertArrayTo64(const char* input) const {

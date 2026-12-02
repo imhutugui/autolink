@@ -16,7 +16,9 @@
 
 cmake_minimum_required(VERSION 3.20)
 
-project(autolink VERSION 0.1.0 LANGUAGES CXX)
+# C is needed for the embedded civetweb source below (the autonomy superproject
+# already enables it; this keeps a standalone autolink build working too).
+project(autolink VERSION 0.1.0 LANGUAGES CXX C)
 
 # Installed autocmake, or the sibling source tree.
 find_package(autocmake CONFIG QUIET)

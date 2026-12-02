@@ -136,7 +136,7 @@ private:
         time_t ts;
         std::string message;
         int32_t level;
-        Msg() : ts(0), message(), level(google::INFO) {}
+        Msg() : ts(0), message(), level(google::GLOG_INFO) {}
         Msg(time_t ts, std::string&& message, int32_t level)
             : ts(ts), message(std::move(message)), level(level) {}
         Msg(const Msg& rsh) {

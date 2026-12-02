@@ -26,7 +26,7 @@ namespace io {
 using croutine::CRoutine;
 using croutine::RoutineState;
 
-PollHandler::PollHandler(int fd)
+PollHandler::PollHandler(SocketHandle fd)
     : fd_(fd), is_read_(false), is_blocking_(false), routine_(nullptr) {}
 
 bool PollHandler::Block(int timeout_ms, bool is_read) {
@@ -69,7 +69,7 @@ bool PollHandler::Check(int timeout_ms) {
         return false;
     }
 
-    if (fd_ < 0) {
+    if (fd_ == kInvalidSocket) {
         AERROR << "invalid fd[" << fd_ << "]";
         return false;
     }
@@ -87,7 +87,7 @@ void PollHandler::Fill(int timeout_ms, bool is_read) {
     is_read_.store(is_read);
 
     request_.fd = fd_;
-    request_.events = EPOLLET | EPOLLONESHOT;
+    request_.events = kEdgeTriggered | EPOLLONESHOT;
     if (is_read) {
         request_.events |= EPOLLIN;
     } else {

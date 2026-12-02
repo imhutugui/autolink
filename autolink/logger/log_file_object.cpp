@@ -44,9 +44,17 @@
  *****************************************************************************/
 #include "autolink/logger/log_file_object.hpp"
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include <cassert>
 #include <iomanip>
@@ -145,18 +153,30 @@ bool LogFileObject::CreateLogfile(const string& time_pid_string) {
     string string_filename =
         base_filename_ + filename_extension_ + time_pid_string;
     const char* filename = string_filename.c_str();
+#if defined(_WIN32)
+    int fd = _open(filename, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                   FLAGS_logfile_mode);
+#else
     int fd = open(filename, O_WRONLY | O_CREAT | O_EXCL, FLAGS_logfile_mode);
+#endif
     if (fd == -1) {
         return false;
     }
+#if !defined(_WIN32)
     // Mark the file close-on-exec. We don't really care if this fails
     fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
 
     file_ = fdopen(fd, "a");  // Make a FILE*.
     if (file_ == nullptr) {   // Man, we're screwed!
+#if defined(_WIN32)
+        _close(fd);
+        _unlink(filename);  // Erase the half-baked evidence
+#else
         close(fd);
         unlink(
             filename);  // Erase the half-baked evidence: an unusable log file
+#endif
         return false;
     }
 
@@ -165,6 +185,8 @@ bool LogFileObject::CreateLogfile(const string& time_pid_string) {
     // we destroy the old symlink and create a new one, so it always
     // points to the latest logfile.)  If it fails, we're sad but it's
     // no error.
+#if !defined(_WIN32)
+    // Windows symlinks need elevation/developer mode; skip the convenience link.
     if (!symlink_basename_.empty()) {
         // take directory from filename
         const char* slash = strrchr(filename, PATH_SEPARATOR);
@@ -196,6 +218,7 @@ bool LogFileObject::CreateLogfile(const string& time_pid_string) {
             }
         }
     }
+#endif
 
     return true;  // Everything worked
 }
@@ -229,8 +252,12 @@ void LogFileObject::Write(bool force_flush, time_t timestamp,
         }
         rollover_attempt_ = 0;
 
-        struct ::tm tm_time;
+        struct ::tm tm_time = {};
+#if defined(_WIN32)
+        localtime_s(&tm_time, &timestamp);
+#else
         localtime_r(&timestamp, &tm_time);
+#endif
 
         // The logfile's filename will have the date/time & pid in it
         ostringstream time_pid_stream;

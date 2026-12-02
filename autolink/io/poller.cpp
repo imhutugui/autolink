@@ -16,12 +16,13 @@
 
 #include "autolink/io/poller.hpp"
 
-#include <fcntl.h>
-#include <sys/epoll.h>
-#include <unistd.h>
-
+#include <cerrno>
 #include <csignal>
 #include <cstring>
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "autolink/common/log.hpp"
 #include "autolink/scheduler/scheduler_factory.hpp"
@@ -57,14 +58,14 @@ bool Poller::Register(const PollRequest& req) {
         return false;
     }
 
-    if (req.fd < 0 || req.callback == nullptr) {
+    if (req.fd == kInvalidSocket || req.callback == nullptr) {
         AERROR << "input is invalid";
         return false;
     }
 
     PollCtrlParam ctrl_param{};
     ctrl_param.fd = req.fd;
-    ctrl_param.event.data.fd = req.fd;
+    SetEventHandle(&ctrl_param.event, req.fd);
     ctrl_param.event.events = req.events;
 
     {
@@ -88,7 +89,7 @@ bool Poller::Unregister(const PollRequest& req) {
         return false;
     }
 
-    if (req.fd < 0 || req.callback == nullptr) {
+    if (req.fd == kInvalidSocket || req.callback == nullptr) {
         AERROR << "input is invalid";
         return false;
     }
@@ -101,9 +102,10 @@ bool Poller::Unregister(const PollRequest& req) {
             return false;
         }
 
-        PollCtrlParam ctrl_param;
+        PollCtrlParam ctrl_param{};
         ctrl_param.operation = EPOLL_CTL_DEL;
         ctrl_param.fd = req.fd;
+        SetEventHandle(&ctrl_param.event, req.fd);
         ctrl_params_[ctrl_param.fd] = ctrl_param;
     }
 
@@ -113,41 +115,32 @@ bool Poller::Unregister(const PollRequest& req) {
 
 bool Poller::Init() {
     epoll_fd_ = epoll_create(kPollSize);
-    if (epoll_fd_ < 0) {
-        AERROR << "epoll create failed, " << strerror(errno);
+    if (epoll_fd_ == kInvalidEpollHandle) {
+        AERROR << "epoll create failed, " << SocketErrorMessage(errno);
         return false;
     }
 
-    // create pipe, and set nonblock
-    if (pipe(pipe_fd_) == -1) {
-        AERROR << "create pipe failed, " << strerror(errno);
-        return false;
-    }
-    if (fcntl(pipe_fd_[0], F_SETFL, O_NONBLOCK) == -1) {
-        AERROR << "set nonblock failed, " << strerror(errno);
-        return false;
-    }
-    if (fcntl(pipe_fd_[1], F_SETFL, O_NONBLOCK) == -1) {
-        AERROR << "set nonblock failed, " << strerror(errno);
+    // Wake-up channel, set non-blocking.
+    if (!CreateNotifierPair(&notifier_fd_[0], &notifier_fd_[1])) {
+        AERROR << "create notify channel failed, "
+               << SocketErrorMessage(LastSocketError());
         return false;
     }
 
-    // add pipe[0] to epoll
+    // Watch the read end of the wake-up channel.
     auto request = std::make_shared<PollRequest>();
-    request->fd = pipe_fd_[0];
+    request->fd = notifier_fd_[0];
     request->events = EPOLLIN;
     request->timeout_ms = -1;
     request->callback = [this](const PollResponse&) {
-        char c = 0;
-        while (read(pipe_fd_[0], &c, 1) > 0) {
-        }
+        DrainNotifier(notifier_fd_[0]);
     };
     requests_[request->fd] = request;
 
     PollCtrlParam ctrl_param{};
     ctrl_param.operation = EPOLL_CTL_ADD;
-    ctrl_param.fd = pipe_fd_[0];
-    ctrl_param.event.data.fd = pipe_fd_[0];
+    ctrl_param.fd = notifier_fd_[0];
+    SetEventHandle(&ctrl_param.event, notifier_fd_[0]);
     ctrl_param.event.events = EPOLLIN;
     ctrl_params_[ctrl_param.fd] = ctrl_param;
 
@@ -162,19 +155,20 @@ void Poller::Clear() {
         thread_.join();
     }
 
-    if (epoll_fd_ >= 0) {
+    if (epoll_fd_ != kInvalidEpollHandle) {
+#ifdef _WIN32
+        epoll_close(epoll_fd_);
+#else
         close(epoll_fd_);
-        epoll_fd_ = -1;
+#endif
+        epoll_fd_ = kInvalidEpollHandle;
     }
 
-    if (pipe_fd_[0] >= 0) {
-        close(pipe_fd_[0]);
-        pipe_fd_[0] = -1;
-    }
-
-    if (pipe_fd_[1] >= 0) {
-        close(pipe_fd_[1]);
-        pipe_fd_[1] = -1;
+    for (auto& fd : notifier_fd_) {
+        if (fd != kInvalidSocket) {
+            CloseSocket(fd);
+            fd = kInvalidSocket;
+        }
     }
 
     {
@@ -195,7 +189,7 @@ void Poller::Poll(int timeout_ms) {
         interval_ms = 1;
     }
 
-    std::unordered_map<int, PollResponse> responses;
+    std::unordered_map<SocketHandle, PollResponse> responses;
     {
         ReadLockGuard<AtomicRWLock> lck(poll_data_lock_);
         for (auto& item : requests_) {
@@ -220,14 +214,16 @@ void Poller::Poll(int timeout_ms) {
 
     if (ready_num > 0) {
         for (int i = 0; i < ready_num; ++i) {
-            int fd = evt[i].data.fd;
-            uint32_t events = evt[i].events;
-            responses[fd] = PollResponse(events);
+            SocketHandle fd = EventHandle(evt[i]);
+            if (fd == kInvalidSocket) {
+                continue;
+            }
+            responses[fd] = PollResponse(evt[i].events);
         }
     }
 
     for (auto& item : responses) {
-        int fd = item.first;
+        SocketHandle fd = item.first;
         auto& response = item.second;
 
         ReadLockGuard<AtomicRWLock> lck(poll_data_lock_);
@@ -238,18 +234,18 @@ void Poller::Poll(int timeout_ms) {
         }
     }
 
-    if (ready_num < 0) {
-        if (errno != EINTR) {
-            AERROR << "epoll wait failed, " << strerror(errno);
-        }
+    if (ready_num < 0 && !IsInterrupted(errno)) {
+        AERROR << "epoll wait failed, " << SocketErrorMessage(errno);
     }
 }
 
 void Poller::ThreadFunc() {
+#ifndef _WIN32
     // block all signals in this thread
     sigset_t signal_set;
     sigfillset(&signal_set);
     pthread_sigmask(SIG_BLOCK, &signal_set, nullptr);
+#endif
 
     while (!is_shutdown_.load()) {
         HandleChanges();
@@ -275,7 +271,7 @@ void Poller::HandleChanges() {
                << "] events[" << item.event.events << "]";
         if (epoll_ctl(epoll_fd_, item.operation, item.fd, &item.event) != 0 &&
             errno != EBADF) {
-            AERROR << "epoll ctl failed, " << strerror(errno);
+            AERROR << "epoll ctl failed, " << SocketErrorMessage(errno);
         }
     }
 }
@@ -294,14 +290,13 @@ int Poller::GetTimeoutMs() {
 }
 
 void Poller::Notify() {
-    std::unique_lock<std::mutex> lock(pipe_mutex_, std::try_to_lock);
+    std::unique_lock<std::mutex> lock(notify_mutex_, std::try_to_lock);
     if (!lock.owns_lock()) {
         return;
     }
 
-    char msg = 'C';
-    if (write(pipe_fd_[1], &msg, 1) < 0) {
-        AWARN << "notify failed, " << strerror(errno);
+    if (WriteNotifier(notifier_fd_[1]) < 0) {
+        AWARN << "notify failed, " << SocketErrorMessage(LastSocketError());
     }
 }
 

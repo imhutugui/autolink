@@ -16,11 +16,29 @@
 
 #include "autolink/common/global_data.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+// <wingdi.h> brings ERROR back as a macro, which breaks ALOG_MODULE's severity
+// token pasting; autolink/common/log.hpp drops it for the same reason.
+#if defined(ERROR)
+#undef ERROR
+#endif
+#else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <cstdlib>
 #include <exception>
@@ -41,6 +59,14 @@ AtomicHashMap<uint64_t, std::string, 256> GlobalData::task_id_map_;
 namespace {
 const std::string& kEmptyString = "";
 std::string program_path() {
+#if defined(_WIN32)
+    char path[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameA(nullptr, path, sizeof(path));
+    if (len == 0 || len >= sizeof(path)) {
+        return kEmptyString;
+    }
+    return std::string(path, len);
+#else
     char path[PATH_MAX];
     auto len = readlink("/proc/self/exe", path, sizeof(path) - 1);
     if (len == -1) {
@@ -48,13 +74,18 @@ std::string program_path() {
     }
     path[len] = '\0';
     return std::string(path);
+#endif
 }
 }  // namespace
 
 GlobalData::GlobalData() {
     InitHostInfo();
     ACHECK(InitConfig());
+#if defined(_WIN32)
+    process_id_ = static_cast<int>(_getpid());
+#else
     process_id_ = getpid();
+#endif
     auto prog_path = program_path();
     if (!prog_path.empty()) {
         process_group_ =
@@ -171,9 +202,17 @@ autolink::proto::ArenaChannelConf GlobalData::GetChannelArenaConf(
 }
 
 void GlobalData::InitHostInfo() {
+#if defined(_WIN32)
+    char host_name[1024] = {0};
+    DWORD host_name_size = sizeof(host_name);
+    if (GetComputerNameA(host_name, &host_name_size) != 0) {
+        host_name_ = host_name;
+    }
+#else
     char host_name[1024];
     gethostname(host_name, sizeof(host_name));
     host_name_ = host_name;
+#endif
 
     domain_id_ = 80;
     const char* domain_env = getenv("AUTOLINK_DOMAIN_ID");
@@ -203,6 +242,40 @@ void GlobalData::InitHostInfo() {
         }
     }
 
+#if defined(_WIN32)
+    // POSIX walks the interface list with getifaddrs(); Winsock has no such
+    // call, so resolve the local host name instead and keep the first
+    // non-loopback IPv4 address.
+    WSADATA wsa_data = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+        AERROR << "WSAStartup failed, we will use 127.0.0.1 as host ip.";
+        return;
+    }
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* results = nullptr;
+    if (getaddrinfo(host_name_.c_str(), nullptr, &hints, &results) != 0) {
+        AERROR << "getaddrinfo failed, we will use 127.0.0.1 as host ip.";
+        return;
+    }
+    for (addrinfo* item = results; item != nullptr; item = item->ai_next) {
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(item->ai_addr);
+        char addr_text[INET_ADDRSTRLEN] = {0};
+        if (inet_ntop(AF_INET, &addr->sin_addr, addr_text, sizeof(addr_text)) ==
+            nullptr) {
+            continue;
+        }
+        std::string tmp_ip(addr_text);
+        if (tmp_ip.substr(0, 3) != "127") {
+            host_ip_ = tmp_ip;
+            break;
+        }
+    }
+    freeaddrinfo(results);
+
+    AINFO << "host ip: " << host_ip_;
+#else
     ifaddrs* ifaddr = nullptr;
     if (getifaddrs(&ifaddr) != 0) {
         AERROR << "getifaddrs failed, we will use 127.0.0.1 as host ip.";
@@ -230,6 +303,7 @@ void GlobalData::InitHostInfo() {
     }
     freeifaddrs(ifaddr);
     AINFO << "host ip: " << host_ip_;
+#endif  // defined(_WIN32)
 }
 
 bool GlobalData::InitConfig() {

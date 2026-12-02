@@ -39,7 +39,8 @@ enum class TransPerf {
     DISPATCH = 6,
     NOTIFY = 7,
     FETCH = 8,
-    CALLBACK = 9,
+    // Not CALLBACK: <winnt.h> defines CALLBACK as a calling-convention macro.
+    CALLBACK_EVENT = 9,
     TRANS_END
 };
 
@@ -184,7 +185,7 @@ public:
             return "NOTIFY";
         } else if (type == TransPerf::FETCH) {
             return "FETCH";
-        } else if (type == TransPerf::CALLBACK) {
+        } else if (type == TransPerf::CALLBACK_EVENT) {
             return "CALLBACK";
         }
         return "";

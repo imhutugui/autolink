@@ -14,9 +14,7 @@
  * limitations under the License.
  *****************************************************************************/
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#include "autolink/io/platform.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -48,14 +46,16 @@ int main(int argc, char* argv[]) {
 
             std::string user_input;
             std::vector<char> server_reply(2049);
-            ssize_t nbytes = 0;
+            autolink::io::SsizeT nbytes = 0;
             uint32_t count = 0;
 
             Session session;
             session.Socket(AF_INET, SOCK_DGRAM, 0);
             if (session.Connect((struct sockaddr*)&server_addr,
                                 sizeof(server_addr)) < 0) {
-                std::cout << "connect to server failed, " << strerror(errno)
+                std::cout << "connect to server failed, "
+                          << autolink::io::SocketErrorMessage(
+                                 autolink::io::LastSocketError())
                           << std::endl;
                 return;
             }

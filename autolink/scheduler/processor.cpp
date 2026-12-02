@@ -16,7 +16,9 @@
 
 #include "autolink/scheduler/processor.hpp"
 
+#if defined(__APPLE__)
 #include <pthread.h>
+#endif
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/resource.h>
@@ -25,6 +27,7 @@
 #endif
 
 #include <chrono>
+#include <functional>
 #include <thread>
 
 #include "autolink/common/global_data.hpp"
@@ -108,7 +111,7 @@ void Processor::BindContext(const std::shared_ptr<ProcessorContext>& context) {
                    [this]() { thread_ = std::thread(&Processor::Run, this); });
 }
 
-std::atomic<pid_t>& Processor::Tid() {
+std::atomic<base::Tid>& Processor::Tid() {
     while (tid_.load() == -1) {
         cpu_relax();
     }

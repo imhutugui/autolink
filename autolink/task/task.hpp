@@ -54,7 +54,8 @@ static void SleepFor(const std::chrono::duration<Rep, Period>& sleep_duration) {
     }
 }
 
-static inline void USleep(useconds_t usec) {
+// useconds_t is POSIX-only; keep the implicit microseconds contract.
+static inline void USleep(int64_t usec) {
     auto routine = croutine::CRoutine::GetCurrentRoutine();
     if (routine == nullptr) {
         std::this_thread::sleep_for(std::chrono::microseconds{usec});

@@ -15,8 +15,11 @@
  *****************************************************************************/
 #pragma once
 
+#if !defined(_WIN32)
 #include <cxxabi.h>
+#endif
 
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -32,6 +35,21 @@
 
 namespace autolink {
 namespace plugin_manager {
+
+// MSVC's typeid().name() is already a readable name; the Itanium ABI used by
+// GCC/Clang needs __cxa_demangle.
+inline std::string DemangleClassName(const char* name) {
+#if defined(_WIN32)
+    return name;
+#else
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+    std::string result =
+        (status == 0 && demangled != nullptr) ? demangled : name;
+    std::free(demangled);
+    return result;
+#endif
+}
 
 class PluginManager
 {
@@ -79,15 +97,8 @@ public:
     template <typename Base>
     bool RegisterInProcessClass(const std::string& derived_class,
                                 const std::string& plugin_name = "") {
-        int status = 0;
-        char* demangled =
-            abi::__cxa_demangle(typeid(Base).name(), 0, 0, &status);
         const std::string base_class_name =
-            (status == 0 && demangled != nullptr) ? demangled
-                                                  : typeid(Base).name();
-        if (demangled != nullptr) {
-            free(demangled);
-        }
+            DemangleClassName(typeid(Base).name());
 
         const std::string resolved_plugin_name =
             plugin_name.empty() ? derived_class : plugin_name;
@@ -246,9 +257,7 @@ std::string PluginManager::GetPluginConfPath(const std::string& class_name,
 
 template <typename Base>
 bool PluginManager::IsLibraryLoaded(const std::string& class_name) {
-    int status = 0;
-    std::string base_class_name =
-        abi::__cxa_demangle(typeid(Base).name(), 0, 0, &status);
+    const std::string base_class_name = DemangleClassName(typeid(Base).name());
     if (plugin_class_plugin_name_map_.find({class_name, base_class_name}) ==
         plugin_class_plugin_name_map_.end()) {
         // not found
@@ -269,9 +278,7 @@ bool PluginManager::CheckAndLoadPluginLibrary(const std::string& class_name) {
     if (IsLibraryLoaded<Base>(class_name)) {
         return true;
     }
-    int status = 0;
-    std::string base_class_name =
-        abi::__cxa_demangle(typeid(Base).name(), 0, 0, &status);
+    const std::string base_class_name = DemangleClassName(typeid(Base).name());
     if (plugin_class_plugin_name_map_.find({class_name, base_class_name}) ==
         plugin_class_plugin_name_map_.end()) {
         // not found
@@ -294,9 +301,7 @@ bool PluginManager::CheckAndLoadPluginLibrary(const std::string& class_name) {
 
 template <typename Base>
 std::vector<std::string> PluginManager::GetDerivedClassNameByBaseClass() {
-    int status = 0;
-    std::string base_class_name =
-        abi::__cxa_demangle(typeid(Base).name(), 0, 0, &status);
+    const std::string base_class_name = DemangleClassName(typeid(Base).name());
     std::vector<std::string> derived_class_name;
     for (const auto& iter : plugin_class_plugin_name_map_) {
         if (iter.first.second == base_class_name) {

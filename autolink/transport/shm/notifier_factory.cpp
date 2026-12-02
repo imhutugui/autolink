@@ -21,7 +21,9 @@
 #include "autolink/common/global_data.hpp"
 #include "autolink/common/log.hpp"
 #include "autolink/transport/shm/condition_notifier.hpp"
+#if !defined(_WIN32)
 #include "autolink/transport/shm/multicast_notifier.hpp"
+#endif
 
 namespace autolink {
 namespace transport {
@@ -37,11 +39,22 @@ auto NotifierFactory::CreateNotifier() -> NotifierPtr {
 
     ADEBUG << "notifier type: " << notifier_type;
 
+#if defined(_WIN32)
+    // The multicast notifier still speaks POSIX sockets; the condition
+    // notifier uses named shared memory and works on Windows.
+    if (notifier_type != ConditionNotifier::Type()) {
+        AWARN << "notifier type [" << notifier_type
+              << "] is not available on Windows, using ["
+              << ConditionNotifier::Type() << "].";
+    }
+    return CreateConditionNotifier();
+#else
     if (notifier_type == MulticastNotifier::Type()) {
         return CreateMulticastNotifier();
     } else if (notifier_type == ConditionNotifier::Type()) {
         return CreateConditionNotifier();
     }
+#endif  // defined(_WIN32)
 
     AINFO << "unknown notifier, we use default notifier: " << notifier_type;
     return CreateConditionNotifier();
@@ -52,7 +65,12 @@ auto NotifierFactory::CreateConditionNotifier() -> NotifierPtr {
 }
 
 auto NotifierFactory::CreateMulticastNotifier() -> NotifierPtr {
+#if defined(_WIN32)
+    AERROR << "multicast notifier is not available on Windows.";
+    return ConditionNotifier::Instance();
+#else
     return MulticastNotifier::Instance();
+#endif  // defined(_WIN32)
 }
 
 }  // namespace transport

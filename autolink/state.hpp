@@ -16,8 +16,10 @@
 
 #pragma once
 
+#if !defined(_WIN32)
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <csignal>
@@ -58,10 +60,17 @@ inline void WaitForShutdown() {
 }
 
 inline void AsyncShutdown() {
+#if defined(_WIN32)
+    // No getpid()/kill() pair; raise() delivers SIGINT to this process.
+    if (std::raise(SIGINT) != 0) {
+        AERROR << "raise(SIGINT) failed.";
+    }
+#else
     pid_t pid = getpid();
     if (kill(pid, SIGINT) != 0) {
         AERROR << strerror(errno);
     }
+#endif
 }
 
 }  // namespace autolink

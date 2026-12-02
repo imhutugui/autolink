@@ -14,9 +14,7 @@
  * limitations under the License.
  *****************************************************************************/
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#include "autolink/io/platform.hpp"
 
 #include <cstdlib>
 #include <iostream>

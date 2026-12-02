@@ -16,9 +16,7 @@
 
 #include "autolink/io/poller.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
+#include <chrono>
 #include <thread>
 
 #include "autolink/init.hpp"
@@ -36,14 +34,12 @@ TEST(PollerTest, operation) {
     PollRequest request;
     EXPECT_FALSE(poller->Register(request));
 
-    int pipe_fd[2] = {-1, -1};
-    ASSERT_EQ(pipe(pipe_fd), 0);
-    ASSERT_EQ(fcntl(pipe_fd[0], F_SETFL, O_NONBLOCK), 0);
-    ASSERT_EQ(fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK), 0);
+    SocketHandle channel_fd[2] = {kInvalidSocket, kInvalidSocket};
+    ASSERT_TRUE(CreateNotifierPair(&channel_fd[0], &channel_fd[1]));
 
     // invalid input, callback is nullptr
-    request.fd = pipe_fd[0];
-    request.events = EPOLLIN | EPOLLET;
+    request.fd = channel_fd[0];
+    request.events = EPOLLIN | kEdgeTriggered;
     request.timeout_ms = 0;
     EXPECT_FALSE(poller->Register(request));
 
@@ -69,13 +65,11 @@ TEST(PollerTest, operation) {
     EXPECT_TRUE(poller->Register(request));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_EQ(response.events, 123);
-    char msg = 'C';
-    ssize_t res = 0;
     int try_num = 3;
-    do {
+    while (try_num > 0 && WriteNotifier(channel_fd[1]) <= 0) {
         --try_num;
-        res = write(pipe_fd[1], &msg, 1);
-    } while (res <= 0 && try_num >= 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_NE(response.events & EPOLLIN, 0);
 
@@ -83,20 +77,20 @@ TEST(PollerTest, operation) {
     EXPECT_FALSE(poller->Unregister(request));
     request.callback = nullptr;
     EXPECT_FALSE(poller->Unregister(request));
-    request.fd = -1;
+    request.fd = kInvalidSocket;
     EXPECT_FALSE(poller->Unregister(request));
 
     poller->Shutdown();
-    request.fd = pipe_fd[0];
-    request.events = EPOLLIN | EPOLLET;
+    request.fd = channel_fd[0];
+    request.events = EPOLLIN | kEdgeTriggered;
     request.timeout_ms = 0;
     request.callback = [](const PollResponse&) {};
     // poller has been shutdown
     EXPECT_FALSE(poller->Register(request));
     EXPECT_FALSE(poller->Unregister(request));
 
-    close(pipe_fd[0]);
-    close(pipe_fd[1]);
+    CloseSocket(channel_fd[0]);
+    CloseSocket(channel_fd[1]);
 }
 
 }  // namespace io

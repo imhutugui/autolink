@@ -16,8 +16,10 @@
 
 #include "autolink/plugin_manager/plugin_manager.hpp"
 
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <unistd.h>
+#endif
 
 #include <memory>
 #include <regex>

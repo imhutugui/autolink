@@ -27,6 +27,11 @@
 #include "autolink/common/log.hpp"
 #include "autolink/croutine/detail/routine_context.hpp"
 
+// <winbase.h> defines Yield() as a macro, which collides with CRoutine::Yield.
+#if defined(_WIN32) && defined(Yield)
+#undef Yield
+#endif
+
 namespace autolink {
 namespace croutine {
 

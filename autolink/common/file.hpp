@@ -20,11 +20,13 @@
 
 #pragma once
 
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <fstream>
@@ -34,6 +36,13 @@
 #include "autolink/common/log.hpp"
 #include "google/protobuf/io/zero_copy_stream_impl.h"
 #include "google/protobuf/text_format.h"
+
+#if defined(_WIN32)
+// Entry types from <dirent.h>, used by ListSubPaths/FindPathByPattern.
+// common/file.cpp reports the same values from Win32 file attributes.
+constexpr unsigned char DT_DIR = 4;
+constexpr unsigned char DT_REG = 8;
+#endif
 
 /**
  * @brief common::util

@@ -24,8 +24,38 @@
 #include <string>
 
 #include "autolink/binary.hpp"
+
+#if defined(_WIN32) && !defined(GLOG_NO_ABBREVIATED_SEVERITIES)
+// <winsock2.h>/<windows.h> define ERROR as a macro, which makes glog refuse to
+// declare its abbreviated severity names. Use the GLOG_* names instead; they
+// are mapped to the severity constants below in one place.
+#define GLOG_NO_ABBREVIATED_SEVERITIES
+#endif
+
 #include "glog/logging.h"
 #include "glog/raw_logging.h"
+
+#if defined(GLOG_NO_ABBREVIATED_SEVERITIES)
+#define AUTOLINK_SEVERITY_INFO google::GLOG_INFO
+#define AUTOLINK_SEVERITY_WARN google::GLOG_WARNING
+#define AUTOLINK_SEVERITY_ERROR google::GLOG_ERROR
+#define AUTOLINK_SEVERITY_FATAL google::GLOG_FATAL
+#else
+#define AUTOLINK_SEVERITY_INFO google::INFO
+#define AUTOLINK_SEVERITY_WARN google::WARNING
+#define AUTOLINK_SEVERITY_ERROR google::ERROR
+#define AUTOLINK_SEVERITY_FATAL google::FATAL
+#endif
+
+#if defined(_WIN32)
+// <wingdi.h> defines ERROR as a macro. ALOG_MODULE token-pastes the severity
+// name (ALOG_MODULE_STREAM_ ## severity), so ERROR must not expand to 0 there.
+// Nothing in autolink uses the Win32 ERROR constant; glog's own ERROR enumerator
+// is spelled GLOG_ERROR on this platform (see AUTOLINK_SEVERITY_*).
+#if defined(ERROR)
+#undef ERROR
+#endif
+#endif
 
 #define LEFT_BRACKET "["
 #define RIGHT_BRACKET "]"
@@ -51,20 +81,20 @@
     ALOG_MODULE_STREAM(log_severity)(module)
 #endif
 
-#define ALOG_MODULE_STREAM_INFO(module)                           \
-    google::LogMessage(__FILE__, __LINE__, google::INFO).stream() \
+#define ALOG_MODULE_STREAM_INFO(module)                                  \
+    google::LogMessage(__FILE__, __LINE__, AUTOLINK_SEVERITY_INFO).stream() \
         << LEFT_BRACKET << module << RIGHT_BRACKET
 
-#define ALOG_MODULE_STREAM_WARN(module)                              \
-    google::LogMessage(__FILE__, __LINE__, google::WARNING).stream() \
+#define ALOG_MODULE_STREAM_WARN(module)                                  \
+    google::LogMessage(__FILE__, __LINE__, AUTOLINK_SEVERITY_WARN).stream() \
         << LEFT_BRACKET << module << RIGHT_BRACKET
 
-#define ALOG_MODULE_STREAM_ERROR(module)                           \
-    google::LogMessage(__FILE__, __LINE__, google::ERROR).stream() \
+#define ALOG_MODULE_STREAM_ERROR(module)                                  \
+    google::LogMessage(__FILE__, __LINE__, AUTOLINK_SEVERITY_ERROR).stream() \
         << LEFT_BRACKET << module << RIGHT_BRACKET
 
-#define ALOG_MODULE_STREAM_FATAL(module)                           \
-    google::LogMessage(__FILE__, __LINE__, google::FATAL).stream() \
+#define ALOG_MODULE_STREAM_FATAL(module)                                  \
+    google::LogMessage(__FILE__, __LINE__, AUTOLINK_SEVERITY_FATAL).stream() \
         << LEFT_BRACKET << module << RIGHT_BRACKET
 
 #define AINFO_IF(cond) ALOG_IF(INFO, cond, MODULE_NAME)

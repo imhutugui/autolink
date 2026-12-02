@@ -116,7 +116,7 @@ void AsyncLogger::FlushBuffer(const std::unique_ptr<std::deque<Msg>>& buffer) {
                 file_name = FLAGS_log_dir + "/" + file_name;
             }
             module_logger_map_[module_name].reset(
-                new LogFileObject(google::INFO, file_name.c_str()));
+                new LogFileObject(google::GLOG_INFO, file_name.c_str()));
             module_logger_map_[module_name]->SetSymlinkBasename(
                 module_name.c_str());
         }

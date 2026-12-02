@@ -99,7 +99,12 @@ std::string Time::ToString() const {
         std::chrono::duration_cast<system_clock::duration>(nano));
     auto time = system_clock::to_time_t(tp);
     struct tm stm;
+#if defined(_WIN32)
+    // MSVC names the thread-safe variant localtime_s, with swapped arguments.
+    auto ret = localtime_s(&stm, &time) == 0 ? &stm : nullptr;
+#else
     auto ret = localtime_r(&time, &stm);
+#endif
     if (ret == nullptr) {
         return std::to_string(static_cast<double>(nanoseconds_) / 1000000000.0);
     }

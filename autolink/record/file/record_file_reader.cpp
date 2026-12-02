@@ -31,7 +31,7 @@ bool RecordFileReader::Open(const std::string& path) {
         AERROR << "File not exist, file: " << path_;
         return false;
     }
-    fd_ = open(path_.data(), O_RDONLY);
+    fd_ = OpenFd(path_, kOpenReadOnly);
     if (fd_ < 0) {
         AERROR << "Open file failed, file: " << path_ << ", fd: " << fd_
                << ", errno: " << errno;
@@ -47,7 +47,7 @@ bool RecordFileReader::Open(const std::string& path) {
 
 void RecordFileReader::Close() {
     if (fd_ >= 0) {
-        close(fd_);
+        CloseFd(fd_);
         fd_ = -1;
     }
 }
@@ -117,7 +117,7 @@ bool RecordFileReader::ReadIndex() {
 }
 
 bool RecordFileReader::ReadSection(Section* section) {
-    ssize_t count = read(fd_, section, sizeof(struct Section));
+    SsizeT count = ReadFd(fd_, section, sizeof(struct Section));
     if (count < 0) {
         AERROR << "Read fd failed, fd_: " << fd_ << ", errno: " << errno;
         return false;
@@ -145,9 +145,9 @@ bool RecordFileReader::ReadChunkBody(int64_t size, proto::ChunkBody* body) {
     std::string payload;
     payload.resize(static_cast<size_t>(size));
     if (size > 0) {
-        const ssize_t count =
-            read(fd_, payload.empty() ? nullptr : &payload[0],
-                 static_cast<size_t>(size));
+        const SsizeT count =
+            ReadFd(fd_, payload.empty() ? nullptr : &payload[0],
+                   static_cast<size_t>(size));
         if (count != size) {
             AERROR << "Read chunk body failed, expect: " << size
                    << ", actual: " << count;

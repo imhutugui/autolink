@@ -17,7 +17,15 @@
 #include "autolink/tools/recorder/player/player.hpp"
 
 #include <iomanip>
+#if defined(_WIN32)
+#include <conio.h>
+
+#include <chrono>
+#include <thread>
+#else
 #include <termios.h>
+#include <unistd.h>
+#endif
 
 #include "autolink/init.hpp"
 
@@ -58,6 +66,15 @@ bool Player::Init() {
 }
 
 static char Getch() {
+#if defined(_WIN32)
+    // _kbhit() does not wait; sleep like the POSIX VTIME=1 read below so the
+    // caller's key thread does not spin.
+    if (_kbhit() == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return 0;
+    }
+    return static_cast<char>(_getch());
+#else
     char buf = 0;
     struct termios old = {0};
     fflush(stdout);
@@ -80,6 +97,7 @@ static char Getch() {
         perror("tcsetattr ~ICANON");
     }
     return buf;
+#endif
 }
 
 bool Player::ThreadFunc_Play_Nohup() {

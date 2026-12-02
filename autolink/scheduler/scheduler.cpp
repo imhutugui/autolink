@@ -16,7 +16,9 @@
 
 #include "autolink/scheduler/scheduler.hpp"
 
+#if defined(__linux__)
 #include <sched.h>
+#endif
 
 #include <utility>
 

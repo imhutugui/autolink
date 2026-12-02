@@ -28,16 +28,16 @@ namespace io {
 class PollHandler
 {
 public:
-    explicit PollHandler(int fd);
+    explicit PollHandler(SocketHandle fd);
     virtual ~PollHandler() = default;
 
     bool Block(int timeout_ms, bool is_read);
     bool Unblock();
 
-    int fd() const {
+    SocketHandle fd() const {
         return fd_;
     }
-    void set_fd(int fd) {
+    void set_fd(SocketHandle fd) {
         fd_ = fd;
     }
 
@@ -46,7 +46,7 @@ private:
     void Fill(int timeout_ms, bool is_read);
     void ResponseCallback(const PollResponse& rsp);
 
-    int fd_;
+    SocketHandle fd_;
     PollRequest request_;
     PollResponse response_;
     std::atomic<bool> is_read_;

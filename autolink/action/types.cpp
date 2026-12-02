@@ -40,11 +40,12 @@ GoalUUID GenerateGoalUUID() {
     GoalUUID uuid;
     static std::random_device rd;
     static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<uint8_t> dis(0, 255);
+    // std::uniform_int_distribution rejects the 8-bit character types.
+    static std::uniform_int_distribution<unsigned int> dis(0, 255);
 
     // Generate random UUID
     for (size_t i = 0; i < uuid.size(); ++i) {
-        uuid[i] = dis(gen);
+        uuid[i] = static_cast<uint8_t>(dis(gen));
     }
 
     // Set version (4) and variant bits according to RFC 4122
