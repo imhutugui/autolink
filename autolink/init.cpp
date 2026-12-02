@@ -38,6 +38,7 @@
 #include "autolink/common/global_data.hpp"
 #include "autolink/data/data_dispatcher.hpp"
 #include "autolink/logger/async_logger.hpp"
+#include "autolink/logger/log_rosout_bridge.hpp"
 #include "autolink/node/node.hpp"
 #include "autolink/proto/clock.pb.h"
 #include "autolink/scheduler/scheduler.hpp"
@@ -177,6 +178,9 @@ bool Init(const char* binary_name, const std::string& dag_info) {
         g_atexit_registered = true;
     }
     SetState(STATE_INITIALIZED);
+    // Warm up the /autolink/rosout writer on the main thread before any
+    // component DSO is dlopen'd (avoids protobuf DescriptorIndex race).
+    logger::InitRosoutBridge();
 
     auto global_data = GlobalData::Instance();
     if (global_data->IsMockTimeMode()) {
@@ -200,6 +204,7 @@ void Clear() {
     if (GetState() == STATE_SHUTDOWN || GetState() == STATE_UNINITIALIZED) {
         return;
     }
+    logger::ShutdownRosoutBridge();
     SysMo::CleanUp();
     TaskManager::CleanUp();
     TimingWheel::CleanUp();
